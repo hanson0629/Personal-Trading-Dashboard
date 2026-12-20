@@ -1,0 +1,1 @@
+"""Meridian Terminal FastAPI Backend."""
