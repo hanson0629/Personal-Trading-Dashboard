@@ -4,7 +4,7 @@ import React, { useEffect, useState } from "react";
 import { X, AlertTriangle, CheckCircle2, ShieldCheck } from "lucide-react";
 import { api } from "@/lib/api";
 import { useTerminal } from "./TerminalContext";
-import { OrderPreview } from "@/lib/types";
+import { OrderPreview, OrderType } from "@/lib/types";
 import { formatCurrency, formatNativePrice, formatSignedPct } from "@/lib/format";
 
 export function TradeDrawer() {
@@ -49,10 +49,14 @@ function TradeDrawerContent({
           : "10";
 
   const [side, setSide] = useState<"BUY" | "SELL">(initialSide);
-  const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
+  const [orderType, setOrderType] = useState<OrderType>("MARKET");
   const [broker, setBroker] = useState<"paper" | "alpaca">("paper");
   const [quantity, setQuantity] = useState<string>(defaultQty);
   const [limitPrice, setLimitPrice] = useState<string>("");
+  const [stopPrice, setStopPrice] = useState<string>("");
+  const [bracketEnabled, setBracketEnabled] = useState<boolean>(false);
+  const [stopLossPrice, setStopLossPrice] = useState<string>("");
+  const [takeProfitPrice, setTakeProfitPrice] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
   const [preview, setPreview] = useState<OrderPreview | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -65,8 +69,18 @@ function TradeDrawerContent({
   useEffect(() => {
     if (!symbol) return;
     const qtyNum = parseFloat(quantity);
-    const limNum = orderType === "LIMIT" ? parseFloat(limitPrice) : undefined;
-    if (orderType === "LIMIT" && qtyNum > 0 && (!limNum || limNum <= 0)) {
+    const needsLimit = orderType === "LIMIT" || orderType === "STOP_LIMIT";
+    const needsStop = orderType === "STOP" || orderType === "STOP_LIMIT";
+    const limNum = needsLimit ? parseFloat(limitPrice) : undefined;
+    const stpNum = needsStop ? parseFloat(stopPrice) : undefined;
+    const slRaw = side === "BUY" && bracketEnabled ? parseFloat(stopLossPrice) : undefined;
+    const tpRaw = side === "BUY" && bracketEnabled ? parseFloat(takeProfitPrice) : undefined;
+    const slNum = slRaw && slRaw > 0 ? slRaw : undefined;
+    const tpNum = tpRaw && tpRaw > 0 ? tpRaw : undefined;
+    if (needsLimit && qtyNum > 0 && (!limNum || limNum <= 0)) {
+      return;
+    }
+    if (needsStop && qtyNum > 0 && (!stpNum || stpNum <= 0)) {
       return;
     }
 
@@ -85,6 +99,9 @@ function TradeDrawerContent({
           order_type: orderType,
           quantity: qtyNum,
           limit_price: limNum,
+          stop_price: stpNum,
+          stop_loss_price: slNum,
+          take_profit_price: tpNum,
           broker,
           notes,
         })
@@ -106,15 +123,20 @@ function TradeDrawerContent({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [symbol, side, orderType, quantity, limitPrice, broker, notes]);
+  }, [symbol, side, orderType, quantity, limitPrice, stopPrice, bracketEnabled, stopLossPrice, takeProfitPrice, broker, notes]);
 
   const refPrice = liveQuote?.price ?? preview?.reference_price ?? 0;
   const currency = liveQuote?.currency ?? preview?.currency ?? (symbol.endsWith(".HK") ? "HKD" : "USD");
+  const boardLot = liveQuote?.board_lot ?? preview?.board_lot ?? 1;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const qtyNum = parseFloat(quantity);
     if (!qtyNum || qtyNum <= 0) return;
+    const needsLimit = orderType === "LIMIT" || orderType === "STOP_LIMIT";
+    const needsStop = orderType === "STOP" || orderType === "STOP_LIMIT";
+    const slVal = side === "BUY" && bracketEnabled && parseFloat(stopLossPrice) > 0 ? parseFloat(stopLossPrice) : undefined;
+    const tpVal = side === "BUY" && bracketEnabled && parseFloat(takeProfitPrice) > 0 ? parseFloat(takeProfitPrice) : undefined;
     setSubmitting(true);
     setError(null);
     setSuccessMsg(null);
@@ -124,21 +146,26 @@ function TradeDrawerContent({
         side,
         order_type: orderType,
         quantity: qtyNum,
-        limit_price: orderType === "LIMIT" ? parseFloat(limitPrice) : undefined,
+        limit_price: needsLimit ? parseFloat(limitPrice) : undefined,
+        stop_price: needsStop ? parseFloat(stopPrice) : undefined,
+        stop_loss_price: slVal,
+        take_profit_price: tpVal,
         broker,
         notes,
       });
       bumpPortfolioVersion();
+      const bracketSuffix =
+        order.stop_loss_price || order.take_profit_price ? " · Bracket legs attached" : "";
       setSuccessMsg(
         order.status === "FILLED"
           ? `${order.side} ${order.quantity} ${order.symbol} filled at ${formatNativePrice(
               order.filled_price ?? refPrice,
               order.currency
-            )}`
-          : `Limit order #${order.id} placed (${order.status}) at ${formatNativePrice(
-              order.limit_price ?? refPrice,
+            )}${bracketSuffix}`
+          : `${order.order_type} order #${order.id} placed (${order.status}) at ${formatNativePrice(
+              order.stop_price ?? order.limit_price ?? refPrice,
               order.currency
-            )}`
+            )}${bracketSuffix}`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Order execution failed");
@@ -210,7 +237,10 @@ function TradeDrawerContent({
               id="drawer-side-sell"
               type="button"
               className={`btn ${side === "SELL" ? "btn-bear" : ""}`}
-              onClick={() => setSide("SELL")}
+              onClick={() => {
+                setSide("SELL");
+                setBracketEnabled(false);
+              }}
             >
               Sell {symbol}
             </button>
@@ -225,15 +255,20 @@ function TradeDrawerContent({
                 className="select"
                 value={orderType}
                 onChange={(e) => {
-                  const val = e.target.value as "MARKET" | "LIMIT";
+                  const val = e.target.value as OrderType;
                   setOrderType(val);
-                  if (val === "LIMIT" && !limitPrice && refPrice > 0) {
+                  if ((val === "LIMIT" || val === "STOP_LIMIT") && !limitPrice && refPrice > 0) {
                     setLimitPrice(String(refPrice));
+                  }
+                  if ((val === "STOP" || val === "STOP_LIMIT") && !stopPrice && refPrice > 0) {
+                    setStopPrice(String(refPrice));
                   }
                 }}
               >
                 <option value="MARKET">Market</option>
                 <option value="LIMIT">Limit</option>
+                <option value="STOP">Stop (Market)</option>
+                <option value="STOP_LIMIT">Stop-Limit</option>
               </select>
             </div>
             <div className="field">
@@ -273,6 +308,30 @@ function TradeDrawerContent({
               onChange={(e) => setQuantity(e.target.value)}
               required
             />
+            {boardLot > 1 && (
+              <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                {[1, 2, 5].map((lots) => (
+                  <button
+                    key={lots}
+                    type="button"
+                    className="btn btn-xs mono"
+                    onClick={() => setQuantity(String(lots * boardLot))}
+                  >
+                    {lots} {lots === 1 ? "Lot" : "Lots"}
+                  </button>
+                ))}
+                {preview?.rounded_quantity && preview.rounded_quantity !== Number(quantity) && (
+                  <button
+                    type="button"
+                    className="btn btn-xs mono"
+                    style={{ color: "var(--accent)", borderColor: "var(--accent)" }}
+                    onClick={() => setQuantity(String(preview.rounded_quantity))}
+                  >
+                    Round to {preview.rounded_quantity}
+                  </button>
+                )}
+              </div>
+            )}
             {side === "SELL" && preview && preview.available_shares > 0 && (
               <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
                 {[0.25, 0.5, 1].map((pct) => (
@@ -287,7 +346,7 @@ function TradeDrawerContent({
                 ))}
               </div>
             )}
-            {side === "BUY" && refPrice > 0 && (
+            {side === "BUY" && refPrice > 0 && boardLot <= 1 && (
               <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
                 {[1000, 2500, 5000].map((usdAmt) => {
                   const nativeAmt = currency === "HKD" ? usdAmt * fxUsdHkd : usdAmt;
@@ -309,7 +368,23 @@ function TradeDrawerContent({
             )}
           </div>
 
-          {orderType === "LIMIT" && (
+          {(orderType === "STOP" || orderType === "STOP_LIMIT") && (
+            <div className="field">
+              <label className="field-label" htmlFor="drawer-stop">Stop Trigger Price ({currency})</label>
+              <input
+                id="drawer-stop"
+                type="number"
+                step="any"
+                min="0"
+                className="input mono"
+                value={stopPrice}
+                onChange={(e) => setStopPrice(e.target.value)}
+                required
+              />
+            </div>
+          )}
+
+          {(orderType === "LIMIT" || orderType === "STOP_LIMIT") && (
             <div className="field">
               <label className="field-label" htmlFor="drawer-limit">Limit Price ({currency})</label>
               <input
@@ -322,6 +397,85 @@ function TradeDrawerContent({
                 onChange={(e) => setLimitPrice(e.target.value)}
                 required
               />
+            </div>
+          )}
+
+          {side === "BUY" && (
+            <div
+              style={{
+                padding: 10,
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-surface-raised)",
+                border: "1px solid var(--border)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+                  <input
+                    id="drawer-bracket-toggle"
+                    type="checkbox"
+                    checked={bracketEnabled}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setBracketEnabled(checked);
+                      if (checked) {
+                        if (!stopLossPrice && preview?.suggested_stop_loss) {
+                          setStopLossPrice(String(preview.suggested_stop_loss));
+                        }
+                        if (!takeProfitPrice && preview?.suggested_take_profit) {
+                          setTakeProfitPrice(String(preview.suggested_take_profit));
+                        }
+                      }
+                    }}
+                  />
+                  Bracket TP / SL (OCO)
+                </label>
+                {bracketEnabled && (preview?.suggested_stop_loss || preview?.suggested_take_profit) && (
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => {
+                      if (preview?.suggested_stop_loss) setStopLossPrice(String(preview.suggested_stop_loss));
+                      if (preview?.suggested_take_profit) setTakeProfitPrice(String(preview.suggested_take_profit));
+                    }}
+                  >
+                    Auto-Fill ATR
+                  </button>
+                )}
+              </div>
+              {bracketEnabled && (
+                <div className="grid-2" style={{ gap: 8 }}>
+                  <div className="field">
+                    <label className="field-label" htmlFor="drawer-sl">Stop-Loss ({currency})</label>
+                    <input
+                      id="drawer-sl"
+                      type="number"
+                      step="any"
+                      min="0"
+                      className="input mono"
+                      value={stopLossPrice}
+                      onChange={(e) => setStopLossPrice(e.target.value)}
+                      placeholder="Optional"
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor="drawer-tp">Take-Profit ({currency})</label>
+                    <input
+                      id="drawer-tp"
+                      type="number"
+                      step="any"
+                      min="0"
+                      className="input mono"
+                      value={takeProfitPrice}
+                      onChange={(e) => setTakeProfitPrice(e.target.value)}
+                      placeholder="Optional"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -379,6 +533,29 @@ function TradeDrawerContent({
                 <span className="txt-muted">Projected Portfolio Weight</span>
                 <span className="mono txt-sec">{preview.projected_weight_pct.toFixed(1)}%</span>
               </div>
+              {(preview.bracket_risk_usd != null || preview.bracket_reward_usd != null) && (
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 11.5,
+                    paddingTop: 6,
+                    borderTop: "1px solid var(--border)",
+                  }}
+                >
+                  <span className="txt-muted">Bracket Risk / Reward</span>
+                  <span className="mono">
+                    {preview.bracket_risk_usd != null && (
+                      <span className="txt-bear">-{formatCurrency(preview.bracket_risk_usd, baseCurrency, fxUsdHkd, true)}</span>
+                    )}
+                    {preview.bracket_risk_usd != null && preview.bracket_reward_usd != null ? " / " : ""}
+                    {preview.bracket_reward_usd != null && (
+                      <span className="txt-bull">+{formatCurrency(preview.bracket_reward_usd, baseCurrency, fxUsdHkd, true)}</span>
+                    )}
+                    {preview.bracket_rr_ratio != null ? ` (${preview.bracket_rr_ratio.toFixed(2)}R)` : ""}
+                  </span>
+                </div>
+              )}
               {preview.suggested_stop_loss && preview.suggested_take_profit && (
                 <div
                   style={{

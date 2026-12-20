@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 MarketType = Literal["US", "HK", "CRYPTO"]
 AssetClassType = Literal["us_equity", "hk_equity", "crypto", "etf"]
 SideType = Literal["BUY", "SELL"]
-OrderType = Literal["MARKET", "LIMIT"]
+OrderType = Literal["MARKET", "LIMIT", "STOP", "STOP_LIMIT"]
 BrokerType = Literal["paper", "alpaca"]
 RatingType = Literal["STRONG BUY", "BUY MORE", "HOLD", "TRIM", "SELL"]
 
@@ -133,6 +133,27 @@ class EquityCurvePoint(BaseModel):
     benchmark_value_usd: float
     return_pct: float
     benchmark_return_pct: float
+    cost_basis_usd: float = 0.0
+    realized_pnl_usd: float = 0.0
+    net_cash_flow_usd: float = 0.0
+    twr_return_pct: float = 0.0
+    snapshot_source: str = "replayed"
+
+
+class PortfolioSnapshotOut(BaseModel):
+    date: str
+    total_equity_usd: float
+    invested_value_usd: float
+    cash_usd: float
+    cost_basis_usd: float
+    unrealized_pnl_usd: float
+    realized_pnl_usd: float
+    net_cash_flow_usd: float
+    twr_index: float
+    benchmark_spy_index: float
+    source: str
+
+    model_config = {"from_attributes": True}
 
 
 class HoldingCreate(BaseModel):
@@ -188,6 +209,10 @@ class OrderRequest(BaseModel):
     order_type: OrderType = "MARKET"
     quantity: float = Field(..., gt=0)
     limit_price: float | None = Field(default=None, gt=0)
+    stop_price: float | None = Field(default=None, gt=0)
+    take_profit_price: float | None = Field(default=None, gt=0)
+    stop_loss_price: float | None = Field(default=None, gt=0)
+    round_to_board_lot: bool = False
     broker: BrokerType = "paper"
     notes: str = ""
 
@@ -214,6 +239,14 @@ class OrderPreview(BaseModel):
     warnings: list[str]
     suggested_stop_loss: float | None = None
     suggested_take_profit: float | None = None
+    board_lot: int = 1
+    rounded_quantity: float | None = None
+    stop_price: float | None = None
+    take_profit_price: float | None = None
+    stop_loss_price: float | None = None
+    bracket_risk_usd: float | None = None
+    bracket_reward_usd: float | None = None
+    bracket_rr_ratio: float | None = None
 
 
 class OrderOut(BaseModel):
@@ -227,6 +260,12 @@ class OrderOut(BaseModel):
     order_type: str
     quantity: float
     limit_price: float | None
+    stop_price: float | None = None
+    take_profit_price: float | None = None
+    stop_loss_price: float | None = None
+    parent_order_id: int | None = None
+    leg_role: str | None = None
+    oco_group_id: str | None = None
     filled_price: float | None
     status: str
     broker: str
@@ -450,6 +489,7 @@ class IntegrationStatus(BaseModel):
     base_currency: str
     risk_profile: str
     fx_usd_hkd: float
+    enforce_hkex_board_lot: bool = False
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -457,3 +497,4 @@ class SettingsUpdateRequest(BaseModel):
     risk_profile: Literal["conservative", "balanced", "aggressive"] | None = None
     alpaca_paper: bool | None = None
     llm_provider: Literal["auto", "gemini", "openai", "anthropic", "none"] | None = None
+    enforce_hkex_board_lot: bool | None = None

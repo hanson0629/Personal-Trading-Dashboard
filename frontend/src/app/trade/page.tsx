@@ -2,7 +2,7 @@
 
 import React, { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { Search, Star, XCircle, CheckCircle2, AlertTriangle, ShieldCheck } from "lucide-react";
+import { Search, Star, XCircle, CheckCircle2, AlertTriangle, ShieldCheck, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { useTerminal } from "@/components/TerminalContext";
 import { QuantChart } from "@/components/QuantChart";
@@ -12,6 +12,7 @@ import {
   MarketHistoryResponse,
   OrderPreview,
   OrderRecord,
+  OrderType,
   Quote,
   SearchInstrument,
   TransactionRecord,
@@ -58,13 +59,18 @@ function TradeTerminalContent() {
 
   // Inline Order Ticket State
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
-  const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
+  const [orderType, setOrderType] = useState<OrderType>("MARKET");
   const [broker, setBroker] = useState<"paper" | "alpaca">("paper");
   const [quantity, setQuantity] = useState<string>("10");
   const [limitPrice, setLimitPrice] = useState<string>("");
+  const [stopPrice, setStopPrice] = useState<string>("");
+  const [bracketEnabled, setBracketEnabled] = useState<boolean>(false);
+  const [stopLossPrice, setStopLossPrice] = useState<string>("");
+  const [takeProfitPrice, setTakeProfitPrice] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
   const [preview, setPreview] = useState<OrderPreview | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [syncingOrders, setSyncingOrders] = useState<boolean>(false);
   const [orderError, setOrderError] = useState<string | null>(null);
   const [orderSuccess, setOrderSuccess] = useState<string | null>(null);
 
@@ -97,6 +103,10 @@ function TradeTerminalContent() {
         setAdvice(adv);
         setQuantity(symbol.endsWith(".HK") ? String(q.board_lot || 100) : symbol.endsWith("-USD") ? "0.05" : "10");
         setLimitPrice(String(q.price));
+        setStopPrice(String(q.price));
+        setBracketEnabled(false);
+        setStopLossPrice(adv?.risk.suggested_stop_loss ? String(adv.risk.suggested_stop_loss) : "");
+        setTakeProfitPrice(adv?.risk.suggested_take_profit ? String(adv.risk.suggested_take_profit) : "");
         setOrderError(null);
         setOrderSuccess(null);
       })
@@ -156,8 +166,16 @@ function TradeTerminalContent() {
   // Order preview debounce
   useEffect(() => {
     const qtyNum = parseFloat(quantity);
-    const limNum = orderType === "LIMIT" ? parseFloat(limitPrice) : undefined;
-    if (orderType === "LIMIT" && qtyNum > 0 && (!limNum || limNum <= 0)) return;
+    const needsLimit = orderType === "LIMIT" || orderType === "STOP_LIMIT";
+    const needsStop = orderType === "STOP" || orderType === "STOP_LIMIT";
+    const limNum = needsLimit ? parseFloat(limitPrice) : undefined;
+    const stpNum = needsStop ? parseFloat(stopPrice) : undefined;
+    const slRaw = side === "BUY" && bracketEnabled ? parseFloat(stopLossPrice) : undefined;
+    const tpRaw = side === "BUY" && bracketEnabled ? parseFloat(takeProfitPrice) : undefined;
+    const slNum = slRaw && slRaw > 0 ? slRaw : undefined;
+    const tpNum = tpRaw && tpRaw > 0 ? tpRaw : undefined;
+    if (needsLimit && qtyNum > 0 && (!limNum || limNum <= 0)) return;
+    if (needsStop && qtyNum > 0 && (!stpNum || stpNum <= 0)) return;
 
     const timer = setTimeout(() => {
       if (!qtyNum || qtyNum <= 0) {
@@ -171,6 +189,9 @@ function TradeTerminalContent() {
           order_type: orderType,
           quantity: qtyNum,
           limit_price: limNum,
+          stop_price: stpNum,
+          stop_loss_price: slNum,
+          take_profit_price: tpNum,
           broker,
           notes,
         })
@@ -181,7 +202,7 @@ function TradeTerminalContent() {
         .catch((err) => setOrderError(err instanceof Error ? err.message : "Preview error"));
     }, 180);
     return () => clearTimeout(timer);
-  }, [symbol, side, orderType, quantity, limitPrice, broker, notes, portfolioVersion]);
+  }, [symbol, side, orderType, quantity, limitPrice, stopPrice, bracketEnabled, stopLossPrice, takeProfitPrice, broker, notes, portfolioVersion]);
 
   const liveQ = quotes[symbol] || quote;
   const inWatchlist = watchlist.some((w) => w.symbol === symbol);
@@ -199,6 +220,10 @@ function TradeTerminalContent() {
     e.preventDefault();
     const qtyNum = parseFloat(quantity);
     if (!qtyNum || qtyNum <= 0) return;
+    const needsLimit = orderType === "LIMIT" || orderType === "STOP_LIMIT";
+    const needsStop = orderType === "STOP" || orderType === "STOP_LIMIT";
+    const slVal = side === "BUY" && bracketEnabled && parseFloat(stopLossPrice) > 0 ? parseFloat(stopLossPrice) : undefined;
+    const tpVal = side === "BUY" && bracketEnabled && parseFloat(takeProfitPrice) > 0 ? parseFloat(takeProfitPrice) : undefined;
     setSubmitting(true);
     setOrderError(null);
     setOrderSuccess(null);
@@ -208,21 +233,26 @@ function TradeTerminalContent() {
         side,
         order_type: orderType,
         quantity: qtyNum,
-        limit_price: orderType === "LIMIT" ? parseFloat(limitPrice) : undefined,
+        limit_price: needsLimit ? parseFloat(limitPrice) : undefined,
+        stop_price: needsStop ? parseFloat(stopPrice) : undefined,
+        stop_loss_price: slVal,
+        take_profit_price: tpVal,
         broker,
         notes,
       });
       bumpPortfolioVersion();
+      const bracketSuffix =
+        ord.stop_loss_price || ord.take_profit_price ? " · Bracket legs attached" : "";
       setOrderSuccess(
         ord.status === "FILLED"
           ? `Executed ${ord.side} ${ord.quantity} ${ord.symbol} @ ${formatNativePrice(
               ord.filled_price ?? liveQ?.price ?? 0,
               ord.currency
-            )}`
-          : `Limit order #${ord.id} resting (${ord.status}) @ ${formatNativePrice(
-              ord.limit_price ?? 0,
+            )}${bracketSuffix}`
+          : `${ord.order_type} order #${ord.id} resting (${ord.status}) @ ${formatNativePrice(
+              ord.stop_price ?? ord.limit_price ?? 0,
               ord.currency
-            )}`
+            )}${bracketSuffix}`
       );
     } catch (err) {
       setOrderError(err instanceof Error ? err.message : "Failed to submit order");
@@ -237,6 +267,18 @@ function TradeTerminalContent() {
       bumpPortfolioVersion();
     } catch {
       // ignore
+    }
+  };
+
+  const handleSyncAlpacaOrders = async () => {
+    setSyncingOrders(true);
+    try {
+      await api.syncAlpacaOrders();
+      bumpPortfolioVersion();
+    } catch {
+      // ignore
+    } finally {
+      setSyncingOrders(false);
     }
   };
 
@@ -474,6 +516,17 @@ function TradeTerminalContent() {
                   {symbol} Quant Profile
                 </button>
               </div>
+              {bottomTab === "orders" && integrationStatus?.alpaca_configured && (
+                <button
+                  id="btn-sync-alpaca-orders"
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={handleSyncAlpacaOrders}
+                  disabled={syncingOrders}
+                >
+                  <RefreshCw size={11} /> {syncingOrders ? "Syncing..." : "Sync Alpaca"}
+                </button>
+              )}
             </div>
 
             {bottomTab === "orders" && (
@@ -499,48 +552,85 @@ function TradeTerminalContent() {
                         </td>
                       </tr>
                     ) : (
-                      orders.slice(0, 15).map((o) => (
-                        <tr key={o.id}>
-                          <td className="mono txt-muted">#{o.id}</td>
-                          <td className="mono" style={{ fontWeight: 600 }}>{o.symbol}</td>
-                          <td>
-                            <span className={`badge ${o.side === "BUY" ? "badge-bull" : "badge-sell"}`}>{o.side}</span>{" "}
-                            <span className="txt-sec" style={{ fontSize: 11.5 }}>{o.order_type}</span>
-                          </td>
-                          <td className="num mono">{formatQty(o.quantity)}</td>
-                          <td className="num mono">
-                            {formatNativePrice(o.filled_price ?? o.limit_price ?? 0, o.currency)}
-                          </td>
-                          <td>
-                            <span
-                              className={`badge ${
-                                o.status === "FILLED"
-                                  ? "badge-bull"
-                                  : o.status === "OPEN"
-                                    ? "badge-hold"
-                                    : "badge-neutral"
-                              }`}
-                            >
-                              {o.status}
-                            </span>
-                          </td>
-                          <td className="txt-sec" style={{ textTransform: "uppercase", fontSize: 11 }}>{o.broker}</td>
-                          <td className="num">
-                            {o.status === "OPEN" ? (
-                              <button
-                                type="button"
-                                className="btn btn-xs"
-                                style={{ color: "var(--bear)" }}
-                                onClick={() => handleCancelOrder(o.id)}
+                      orders.slice(0, 20).map((o) => {
+                        const legBadge =
+                          o.leg_role === "TAKE_PROFIT"
+                            ? { label: "TP", cls: "badge-bull" }
+                            : o.leg_role === "STOP_LOSS"
+                              ? { label: "SL", cls: "badge-sell" }
+                              : o.leg_role === "ENTRY"
+                                ? { label: "BRACKET", cls: "badge-us" }
+                                : null;
+                        const priceText = o.filled_price
+                          ? formatNativePrice(o.filled_price, o.currency)
+                          : o.order_type === "STOP_LIMIT"
+                            ? `STP ${formatNativePrice(o.stop_price ?? 0, o.currency)} → LMT ${formatNativePrice(o.limit_price ?? 0, o.currency)}`
+                            : o.order_type === "STOP"
+                              ? `STP ${formatNativePrice(o.stop_price ?? 0, o.currency)}`
+                              : o.limit_price
+                                ? `LMT ${formatNativePrice(o.limit_price, o.currency)}`
+                                : "MKT";
+                        const canCancel = o.status === "OPEN" || o.status === "PENDING_PARENT";
+                        return (
+                          <tr key={o.id}>
+                            <td className="mono txt-muted">#{o.id}</td>
+                            <td className="mono" style={{ fontWeight: 600 }}>
+                              {o.symbol}
+                              {legBadge && (
+                                <span
+                                  className={`badge ${legBadge.cls}`}
+                                  style={{ marginLeft: 6, fontSize: 9.5, padding: "1px 5px" }}
+                                >
+                                  {legBadge.label}
+                                </span>
+                              )}
+                            </td>
+                            <td>
+                              <span className={`badge ${o.side === "BUY" ? "badge-bull" : "badge-sell"}`}>{o.side}</span>{" "}
+                              <span className="txt-sec" style={{ fontSize: 11.5 }}>{o.order_type}</span>
+                            </td>
+                            <td className="num mono">{formatQty(o.quantity)}</td>
+                            <td className="num mono">
+                              <div>{priceText}</div>
+                              {(o.stop_loss_price || o.take_profit_price) && (
+                                <div className="txt-muted" style={{ fontSize: 10 }}>
+                                  {o.stop_loss_price ? `SL ${formatNativePrice(o.stop_loss_price, o.currency)}` : ""}
+                                  {o.stop_loss_price && o.take_profit_price ? " · " : ""}
+                                  {o.take_profit_price ? `TP ${formatNativePrice(o.take_profit_price, o.currency)}` : ""}
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              <span
+                                className={`badge ${
+                                  o.status === "FILLED"
+                                    ? "badge-bull"
+                                    : o.status === "OPEN"
+                                      ? "badge-hold"
+                                      : "badge-neutral"
+                                }`}
                               >
-                                <XCircle size={12} /> Cancel
-                              </button>
-                            ) : (
-                              <span className="txt-muted">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))
+                                {o.status === "PENDING_PARENT" ? "PENDING" : o.status}
+                              </span>
+                            </td>
+                            <td className="txt-sec" style={{ textTransform: "uppercase", fontSize: 11 }}>{o.broker}</td>
+                            <td className="num">
+                              {canCancel ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  style={{ color: "var(--bear)" }}
+                                  onClick={() => handleCancelOrder(o.id)}
+                                >
+                                  <XCircle size={12} /> Cancel
+                                </button>
+                              ) : (
+                                <span className="txt-muted">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -569,7 +659,17 @@ function TradeTerminalContent() {
                         </td>
                         <td className="mono" style={{ fontWeight: 600 }}>{t.symbol}</td>
                         <td>
-                          <span className={`badge ${t.side === "BUY" ? "badge-bull" : "badge-sell"}`}>{t.side}</span>
+                          <span
+                            className={`badge ${
+                              t.side === "BUY" || t.side === "DEPOSIT"
+                                ? "badge-bull"
+                                : t.side === "SELL" || t.side === "WITHDRAW"
+                                  ? "badge-sell"
+                                  : "badge-neutral"
+                            }`}
+                          >
+                            {t.side}
+                          </span>
                         </td>
                         <td className="num mono">{formatQty(t.quantity)}</td>
                         <td className="num mono">{formatNativePrice(t.price, t.currency)}</td>
@@ -658,7 +758,10 @@ function TradeTerminalContent() {
                   id="ticket-side-sell"
                   type="button"
                   className={`btn ${side === "SELL" ? "btn-bear" : ""}`}
-                  onClick={() => setSide("SELL")}
+                  onClick={() => {
+                    setSide("SELL");
+                    setBracketEnabled(false);
+                  }}
                 >
                   Sell
                 </button>
@@ -671,10 +774,22 @@ function TradeTerminalContent() {
                     id="ticket-type"
                     className="select"
                     value={orderType}
-                    onChange={(e) => setOrderType(e.target.value as "MARKET" | "LIMIT")}
+                    onChange={(e) => {
+                      const val = e.target.value as OrderType;
+                      setOrderType(val);
+                      const px = liveQ?.price ?? preview?.reference_price ?? 0;
+                      if ((val === "LIMIT" || val === "STOP_LIMIT") && !limitPrice && px > 0) {
+                        setLimitPrice(String(px));
+                      }
+                      if ((val === "STOP" || val === "STOP_LIMIT") && !stopPrice && px > 0) {
+                        setStopPrice(String(px));
+                      }
+                    }}
                   >
                     <option value="MARKET">Market</option>
                     <option value="LIMIT">Limit</option>
+                    <option value="STOP">Stop (Market)</option>
+                    <option value="STOP_LIMIT">Stop-Limit</option>
                   </select>
                 </div>
                 <div className="field">
@@ -712,9 +827,55 @@ function TradeTerminalContent() {
                   onChange={(e) => setQuantity(e.target.value)}
                   required
                 />
+                {(liveQ?.board_lot ?? preview?.board_lot ?? 1) > 1 && (
+                  <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                    {[1, 2, 5].map((lots) => {
+                      const lotSz = liveQ?.board_lot ?? preview?.board_lot ?? 100;
+                      return (
+                        <button
+                          key={lots}
+                          type="button"
+                          className="btn btn-xs mono"
+                          onClick={() => setQuantity(String(lots * lotSz))}
+                        >
+                          {lots} {lots === 1 ? "Lot" : "Lots"}
+                        </button>
+                      );
+                    })}
+                    {preview?.rounded_quantity && preview.rounded_quantity !== Number(quantity) && (
+                      <button
+                        id="ticket-round-lot-btn"
+                        type="button"
+                        className="btn btn-xs mono"
+                        style={{ color: "var(--accent)", borderColor: "var(--accent)" }}
+                        onClick={() => setQuantity(String(preview.rounded_quantity))}
+                      >
+                        Round to {preview.rounded_quantity}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {orderType === "LIMIT" && (
+              {(orderType === "STOP" || orderType === "STOP_LIMIT") && (
+                <div className="field">
+                  <label className="field-label" htmlFor="ticket-stop">
+                    Stop Trigger Price ({liveQ?.currency || "USD"})
+                  </label>
+                  <input
+                    id="ticket-stop"
+                    type="number"
+                    step="any"
+                    min="0"
+                    className="input mono"
+                    value={stopPrice}
+                    onChange={(e) => setStopPrice(e.target.value)}
+                    required
+                  />
+                </div>
+              )}
+
+              {(orderType === "LIMIT" || orderType === "STOP_LIMIT") && (
                 <div className="field">
                   <label className="field-label" htmlFor="ticket-limit">
                     Limit Price ({liveQ?.currency || "USD"})
@@ -729,6 +890,90 @@ function TradeTerminalContent() {
                     onChange={(e) => setLimitPrice(e.target.value)}
                     required
                   />
+                </div>
+              )}
+
+              {side === "BUY" && (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-surface-raised)",
+                    border: "1px solid var(--border)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+                      <input
+                        id="ticket-bracket-toggle"
+                        type="checkbox"
+                        checked={bracketEnabled}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setBracketEnabled(checked);
+                          if (checked) {
+                            const sugSl = preview?.suggested_stop_loss ?? advice?.risk.suggested_stop_loss;
+                            const sugTp = preview?.suggested_take_profit ?? advice?.risk.suggested_take_profit;
+                            if (sugSl) setStopLossPrice(String(sugSl));
+                            if (sugTp) setTakeProfitPrice(String(sugTp));
+                          }
+                        }}
+                      />
+                      Bracket TP / SL (OCO)
+                    </label>
+                    {bracketEnabled && (
+                      <button
+                        id="ticket-autofill-atr-btn"
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => {
+                          const sugSl = preview?.suggested_stop_loss ?? advice?.risk.suggested_stop_loss;
+                          const sugTp = preview?.suggested_take_profit ?? advice?.risk.suggested_take_profit;
+                          if (sugSl) setStopLossPrice(String(sugSl));
+                          if (sugTp) setTakeProfitPrice(String(sugTp));
+                        }}
+                      >
+                        Auto-Fill ATR
+                      </button>
+                    )}
+                  </div>
+                  {bracketEnabled && (
+                    <div className="grid-2" style={{ gap: 8 }}>
+                      <div className="field">
+                        <label className="field-label" htmlFor="ticket-sl">
+                          Stop-Loss ({liveQ?.currency || "USD"})
+                        </label>
+                        <input
+                          id="ticket-sl"
+                          type="number"
+                          step="any"
+                          min="0"
+                          className="input mono"
+                          value={stopLossPrice}
+                          onChange={(e) => setStopLossPrice(e.target.value)}
+                          placeholder="Optional"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label" htmlFor="ticket-tp">
+                          Take-Profit ({liveQ?.currency || "USD"})
+                        </label>
+                        <input
+                          id="ticket-tp"
+                          type="number"
+                          step="any"
+                          min="0"
+                          className="input mono"
+                          value={takeProfitPrice}
+                          onChange={(e) => setTakeProfitPrice(e.target.value)}
+                          placeholder="Optional"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -781,6 +1026,29 @@ function TradeTerminalContent() {
                     <span className="txt-muted">Cash Available</span>
                     <span className="mono txt-sec">{formatCurrency(preview.available_cash_usd, baseCurrency, fxUsdHkd)}</span>
                   </div>
+                  {(preview.bracket_risk_usd != null || preview.bracket_reward_usd != null) && (
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        fontSize: 11.5,
+                        paddingTop: 5,
+                        borderTop: "1px solid var(--border)",
+                      }}
+                    >
+                      <span className="txt-muted">Bracket Risk / Reward</span>
+                      <span className="mono">
+                        {preview.bracket_risk_usd != null && (
+                          <span className="txt-bear">-{formatCurrency(preview.bracket_risk_usd, baseCurrency, fxUsdHkd, true)}</span>
+                        )}
+                        {preview.bracket_risk_usd != null && preview.bracket_reward_usd != null ? " / " : ""}
+                        {preview.bracket_reward_usd != null && (
+                          <span className="txt-bull">+{formatCurrency(preview.bracket_reward_usd, baseCurrency, fxUsdHkd, true)}</span>
+                        )}
+                        {preview.bracket_rr_ratio != null ? ` (${preview.bracket_rr_ratio.toFixed(2)}R)` : ""}
+                      </span>
+                    </div>
+                  )}
                   {preview.suggested_stop_loss && preview.suggested_take_profit && (
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
                       <span className="txt-muted" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>

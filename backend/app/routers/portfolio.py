@@ -6,23 +6,27 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Holding, Transaction
+from app.models import Holding, PortfolioSnapshot, Transaction
 from app.schemas import (
     CashAdjustRequest,
     CsvImportResult,
     EquityCurvePoint,
     HoldingCreate,
     HoldingUpdate,
+    PortfolioSnapshotOut,
     PortfolioSummary,
     TransactionOut,
 )
-from app.services.execution import evaluate_open_limit_orders
+from app.services.execution import evaluate_open_orders, sync_open_alpaca_orders
 from app.services.portfolio import (
+    capture_today_snapshot,
     compute_equity_curve,
     ensure_account_balances,
     export_holdings_csv,
     get_portfolio_summary,
     import_holdings_from_csv,
+    rebuild_portfolio_snapshots,
+    record_cash_transaction,
     reset_portfolio,
     sync_from_alpaca,
     upsert_manual_holding,
@@ -43,13 +47,40 @@ class CsvTextImportRequest(BaseModel):
 
 @router.get("/summary", response_model=PortfolioSummary)
 def portfolio_summary(force_tick: bool = False, db: Session = Depends(get_db)):
-    evaluate_open_limit_orders(db)
+    evaluate_open_orders(db)
+    sync_open_alpaca_orders(db, force=False)
     return get_portfolio_summary(db, force_tick=force_tick)
 
 
 @router.get("/equity-curve", response_model=list[EquityCurvePoint])
-def portfolio_equity_curve(days: int = Query(default=90, ge=14, le=260), db: Session = Depends(get_db)):
-    return compute_equity_curve(db, days=days)
+def portfolio_equity_curve(
+    days: int = Query(default=90, ge=14, le=260),
+    rebuild: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
+    return compute_equity_curve(db, days=days, rebuild=rebuild)
+
+
+@router.get("/snapshots", response_model=list[PortfolioSnapshotOut])
+def portfolio_snapshots(limit: int = Query(default=180, ge=1, le=365), db: Session = Depends(get_db)):
+    rows = db.query(PortfolioSnapshot).order_by(PortfolioSnapshot.date.desc()).limit(limit).all()
+    return list(reversed(rows))
+
+
+@router.post("/snapshots/capture")
+def capture_portfolio_snapshot(rebuild: bool = Query(default=False), db: Session = Depends(get_db)):
+    if rebuild:
+        snaps = rebuild_portfolio_snapshots(db, days=180, preserve_live=False)
+        latest = snaps[-1] if snaps else capture_today_snapshot(db)
+    else:
+        latest = capture_today_snapshot(db)
+    count = db.query(PortfolioSnapshot).count()
+    return {
+        "date": latest.date,
+        "snapshots_count": count,
+        "total_equity_usd": latest.total_equity_usd,
+        "source": latest.source,
+    }
 
 
 @router.get("/transactions", response_model=list[TransactionOut])
@@ -94,6 +125,10 @@ def update_holding(holding_id: int, payload: HoldingUpdate, db: Session = Depend
         row.notes = payload.notes
     db.commit()
     db.refresh(row)
+    try:
+        capture_today_snapshot(db)
+    except Exception:
+        pass
     return {"id": row.id, "symbol": row.symbol, "quantity": row.quantity, "avg_cost": row.avg_cost}
 
 
@@ -105,6 +140,10 @@ def delete_holding(holding_id: int, db: Session = Depends(get_db)):
     sym = row.symbol
     db.delete(row)
     db.commit()
+    try:
+        capture_today_snapshot(db)
+    except Exception:
+        pass
     return {"deleted": True, "symbol": sym}
 
 
@@ -112,6 +151,7 @@ def delete_holding(holding_id: int, db: Session = Depends(get_db)):
 def adjust_cash(payload: CashAdjustRequest, db: Session = Depends(get_db)):
     usd, hkd = ensure_account_balances(db)
     target = usd if payload.currency == "USD" else hkd
+    prev_balance = float(target.cash_balance)
     if payload.mode == "set":
         if payload.amount < 0:
             raise HTTPException(status_code=400, detail="Cash balance cannot be negative.")
@@ -125,6 +165,11 @@ def adjust_cash(payload: CashAdjustRequest, db: Session = Depends(get_db)):
             raise HTTPException(status_code=400, detail="Invalid withdrawal amount.")
         target.cash_balance = round(target.cash_balance - payload.amount, 2)
     db.commit()
+    record_cash_transaction(db, payload.currency, payload.mode, payload.amount, prev_balance)
+    try:
+        capture_today_snapshot(db)
+    except Exception:
+        pass
     return {"currency": target.currency, "cash_balance": target.cash_balance}
 
 
@@ -176,7 +221,14 @@ def csv_template():
 @router.post("/sync-alpaca")
 def sync_alpaca(db: Session = Depends(get_db)):
     try:
-        return sync_from_alpaca(db)
+        order_sync = sync_open_alpaca_orders(db, force=True)
+        res = sync_from_alpaca(db)
+        try:
+            capture_today_snapshot(db)
+        except Exception:
+            pass
+        res["orders_synced"] = order_sync
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

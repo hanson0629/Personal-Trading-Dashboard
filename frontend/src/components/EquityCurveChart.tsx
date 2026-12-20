@@ -55,7 +55,8 @@ export function EquityCurveChart({ data, baseCurrency, fxUsdHkd }: Props) {
   }
 
   const activePoint = hoverIdx !== null ? data[hoverIdx] : data[data.length - 1];
-  const isUp = activePoint.return_pct >= 0;
+  const displayReturnPct = activePoint.twr_return_pct ?? activePoint.return_pct;
+  const isUp = displayReturnPct >= 0;
   const strokeColor = isUp ? "var(--bull)" : "var(--bear)";
 
   return (
@@ -66,13 +67,27 @@ export function EquityCurveChart({ data, baseCurrency, fxUsdHkd }: Props) {
           <span className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
             {formatCurrency(activePoint.total_equity_usd, baseCurrency, fxUsdHkd)}
           </span>
-          <span className={`mono ${activePoint.return_pct >= 0 ? "txt-bull" : "txt-bear"}`} style={{ fontSize: 12.5, fontWeight: 600 }}>
-            Portfolio {formatSignedPct(activePoint.return_pct)}
+          <span className={`mono ${displayReturnPct >= 0 ? "txt-bull" : "txt-bear"}`} style={{ fontSize: 12.5, fontWeight: 600 }}>
+            Portfolio TWR {formatSignedPct(displayReturnPct)}
           </span>
           <span className="mono txt-sec" style={{ fontSize: 12 }}>
             SPY Benchmark {formatSignedPct(activePoint.benchmark_return_pct)}
           </span>
           <span className="mono txt-muted" style={{ fontSize: 11.5 }}>{activePoint.date}</span>
+          {activePoint.realized_pnl_usd !== undefined && activePoint.realized_pnl_usd !== 0 && (
+            <span className="mono txt-muted" style={{ fontSize: 11 }}>
+              Realized {activePoint.realized_pnl_usd >= 0 ? "+" : ""}
+              {formatCurrency(activePoint.realized_pnl_usd, baseCurrency, fxUsdHkd, true)}
+            </span>
+          )}
+          {activePoint.snapshot_source && (
+            <span
+              className={`badge ${activePoint.snapshot_source === "live" ? "badge-bull" : "badge-neutral"}`}
+              style={{ fontSize: 9.5, padding: "1px 6px" }}
+            >
+              {activePoint.snapshot_source.toUpperCase()}
+            </span>
+          )}
         </div>
 
         <div style={{ display: "flex", gap: 14, fontSize: 11.5, color: "var(--ink-secondary)" }}>

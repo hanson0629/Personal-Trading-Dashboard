@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import csv
 import io
 from datetime import datetime, timedelta, timezone
@@ -63,6 +64,7 @@ def seed_initial_data_if_needed(db: Session) -> None:
     set_app_setting(db, "base_currency", settings.default_base_currency)
     set_app_setting(db, "risk_profile", settings.risk_profile)
     set_app_setting(db, "llm_provider", settings.llm_provider)
+    set_app_setting(db, "enforce_hkex_board_lot", "false")
 
     # Curated starter paper portfolio showcasing US stocks/ETFs, HKEX equities, and Crypto
     starter_holdings = [
@@ -81,6 +83,7 @@ def seed_initial_data_if_needed(db: Session) -> None:
     now = datetime.now(timezone.utc)
     for sym, qty, cost, pdate, notes in starter_holdings:
         meta = infer_instrument_meta(sym)
+        buy_qty = qty + 25.0 if meta.symbol == "NVDA" else qty
         db.add(
             Holding(
                 symbol=meta.symbol,
@@ -103,7 +106,7 @@ def seed_initial_data_if_needed(db: Session) -> None:
                 market=meta.market,
                 currency=meta.currency,
                 side="BUY",
-                quantity=qty,
+                quantity=buy_qty,
                 price=cost,
                 fees=0.0,
                 fx_rate_to_usd=1.0 / fx if meta.currency == "HKD" else 1.0,
@@ -315,72 +318,469 @@ def get_portfolio_summary(db: Session, force_tick: bool = False) -> dict[str, An
     }
 
 
-def compute_equity_curve(db: Session, days: int = 90) -> list[dict[str, Any]]:
+def record_cash_transaction(
+    db: Session,
+    currency: str,
+    mode: str,
+    amount: float,
+    previous_balance: float,
+) -> Transaction | None:
+    """Record a cash deposit/withdrawal/adjustment delta as a Transaction for accurate TWR replay."""
+    ccy = currency.upper()
+    if mode == "set":
+        delta = round(amount - previous_balance, 2)
+    elif mode == "deposit":
+        delta = round(amount, 2)
+    elif mode == "withdraw":
+        delta = -round(amount, 2)
+    else:
+        return None
+
+    if abs(delta) < 1e-6:
+        return None
+
+    side = "DEPOSIT" if delta > 0 else "WITHDRAW"
+    tx = Transaction(
+        symbol=ccy,
+        asset_class="cash",
+        market="HK" if ccy == "HKD" else "US",
+        currency=ccy,
+        side=side,
+        quantity=abs(delta),
+        price=1.0,
+        fees=0.0,
+        fx_rate_to_usd=round(market_data_service.fx_rate_to_usd(ccy), 6),
+        realized_pnl_usd=None,
+        order_type="CASH",
+        broker="paper",
+        notes=f"Cash {mode} ({ccy})",
+        executed_at=datetime.now(timezone.utc),
+    )
+    db.add(tx)
+    db.commit()
+    db.refresh(tx)
+    return tx
+
+
+def _price_on_date(sorted_dates: list[str], closes: list[float], target_date: str) -> float:
+    """Return the latest close price on or before target_date using bisect_right (falls back to earliest)."""
+    if not sorted_dates or not closes:
+        return 0.0
+    idx = bisect.bisect_right(sorted_dates, target_date) - 1
+    if idx < 0:
+        return closes[0]
+    return closes[min(idx, len(closes) - 1)]
+
+
+def _tx_date_str(tx: Transaction) -> str:
+    dt = tx.executed_at
+    if dt is None:
+        return datetime.now(timezone.utc).date().isoformat()
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    return dt.date().isoformat()
+
+
+def rebuild_portfolio_snapshots(
+    db: Session,
+    days: int = 180,
+    preserve_live: bool = True,
+) -> list[PortfolioSnapshot]:
     """
-    Reconstruct portfolio mark-to-market equity curve over trailing `days` using actual
-    historical close prices of current holdings + cash, benchmarked against SPY.
+    Reconstruct daily PortfolioSnapshot rows using backward-anchored transaction replay
+    and calendar-date-aligned prices across US, HKEX, and Crypto, computing daily
+    Time-Weighted Return (TWR) net of external cash flows.
     """
     summary = get_portfolio_summary(db)
-    holdings = summary["holdings"]
-    total_cash_usd = summary["total_cash_usd"]
-    cost_basis_usd = summary["cost_basis_usd"]
     fx = summary["fx_usd_hkd"]
 
-    spy_df, _ = market_data_service.get_history_df("SPY", days=days)
-    dates = spy_df["Date"].tolist()
-    spy_closes = spy_df["Close"].astype(float).tolist()
+    target_days = max(days, 180)
+    spy_df, _ = market_data_service.get_history_df("SPY", days=target_days)
+    dates = [str(d) for d in spy_df["Date"].tolist()]
+    spy_closes = [float(c) for c in spy_df["Close"].astype(float).tolist()]
 
-    if not holdings:
-        base_eq = max(total_cash_usd, 1.0)
-        return [
-            {
-                "date": dates[i],
-                "total_equity_usd": round(total_cash_usd, 2),
-                "invested_value_usd": 0.0,
-                "cash_usd": round(total_cash_usd, 2),
-                "unrealized_pnl_usd": 0.0,
-                "benchmark_value_usd": round(base_eq * (spy_closes[i] / spy_closes[0]), 2),
-                "return_pct": 0.0,
-                "benchmark_return_pct": round(((spy_closes[i] / spy_closes[0]) - 1.0) * 100.0, 2),
-            }
-            for i in range(len(dates))
-        ]
+    if not dates:
+        return []
 
-    # Map each holding's close prices aligned to SPY dates (last `len(dates)` bars)
-    holding_series: list[tuple[dict[str, Any], list[float]]] = []
-    for h in holdings:
-        df, _ = market_data_service.get_history_df(h["symbol"], days=max(days + 10, 120))
-        closes = df["Close"].astype(float).tail(len(dates)).tolist()
-        if len(closes) < len(dates):
-            pad = [closes[0]] * (len(dates) - len(closes))
-            closes = pad + closes
-        holding_series.append((h, closes))
+    n = len(dates)
+    start_date = dates[0]
+    end_date = dates[-1]
+
+    txs = db.query(Transaction).order_by(Transaction.executed_at.desc(), Transaction.id.desc()).all()
+    holdings_rows = db.query(Holding).all()
+
+    # Collect all symbols involved (current holdings + historical transactions excluding CASH)
+    all_symbols: set[str] = {h.symbol for h in holdings_rows}
+    symbol_currency: dict[str, str] = {h.symbol: h.currency for h in holdings_rows}
+    for tx in txs:
+        if tx.side in ("BUY", "SELL") and tx.asset_class != "cash":
+            all_symbols.add(tx.symbol)
+            symbol_currency.setdefault(tx.symbol, tx.currency)
+
+    # Preload date-aligned historical close series for every symbol involved
+    price_series: dict[str, tuple[list[str], list[float]]] = {}
+    live_prices: dict[str, float] = {h["symbol"]: float(h["current_price"]) for h in summary["holdings"]}
+    for sym in all_symbols:
+        df, _ = market_data_service.get_history_df(sym, days=max(target_days + 30, 260))
+        if not df.empty:
+            s_dates = [str(d) for d in df["Date"].tolist()]
+            s_closes = [float(c) for c in df["Close"].astype(float).tolist()]
+            price_series[sym] = (s_dates, s_closes)
+        if sym not in live_prices:
+            q = market_data_service.get_quote(sym)
+            live_prices[sym] = float(q["price"])
+
+    # Determine holdings lacking any BUY transaction inside our ledger so manual/CSV imports
+    # added during the window act as in-kind deposits rather than fake TWR spikes.
+    syms_with_buy_tx = {tx.symbol for tx in txs if tx.side == "BUY" and tx.asset_class != "cash"}
+    synthetic_events: list[dict[str, Any]] = []
+    for h in holdings_rows:
+        if h.source in ("manual", "csv", "alpaca") and h.symbol not in syms_with_buy_tx:
+            pdate = (h.purchase_date or "").strip()[:10]
+            if pdate and start_date < pdate <= end_date:
+                synthetic_events.append(
+                    {
+                        "date": pdate,
+                        "symbol": h.symbol,
+                        "quantity": float(h.quantity),
+                        "avg_cost": float(h.avg_cost),
+                        "currency": h.currency,
+                    }
+                )
+
+    # Group real transactions and synthetic events by calendar date
+    tx_by_date: dict[str, list[Transaction]] = {}
+    for tx in txs:
+        d_str = _tx_date_str(tx)
+        tx_by_date.setdefault(d_str, []).append(tx)
+
+    syn_by_date: dict[str, list[dict[str, Any]]] = {}
+    for ev in synthetic_events:
+        syn_by_date.setdefault(ev["date"], []).append(ev)
+
+    # Current state at dates[-1] (exact match with get_portfolio_summary)
+    qty_map: dict[str, float] = {h.symbol: float(h.quantity) for h in holdings_rows}
+    cb_native_map: dict[str, float] = {h.symbol: float(h.quantity) * float(h.avg_cost) for h in holdings_rows}
+    cash_usd = float(summary["total_cash_usd"])
+    realized_pnl_usd = float(summary["realized_pnl_usd"])
+
+    # Arrays storing end-of-day state for each index i in [0..n-1]
+    daily_invested = [0.0] * n
+    daily_cash = [0.0] * n
+    daily_cost_basis = [0.0] * n
+    daily_unrealized = [0.0] * n
+    daily_realized = [0.0] * n
+    daily_equity = [0.0] * n
+    daily_net_cf = [0.0] * n
+
+    def _compute_day_totals(day_idx: int) -> tuple[float, float]:
+        d_str = dates[day_idx]
+        inv_usd = 0.0
+        cb_usd = 0.0
+        for sym, qty in qty_map.items():
+            if qty <= 1e-8:
+                continue
+            ccy = symbol_currency.get(sym, "USD")
+            rate = (1.0 / fx) if ccy == "HKD" else 1.0
+            if day_idx == n - 1:
+                px = live_prices.get(sym, 0.0)
+            elif sym in price_series:
+                s_dates, s_closes = price_series[sym]
+                px = _price_on_date(s_dates, s_closes, d_str)
+            else:
+                px = live_prices.get(sym, 0.0)
+            inv_usd += qty * px * rate
+            cb_usd += max(0.0, cb_native_map.get(sym, 0.0)) * rate
+        return inv_usd, cb_usd
+
+    def _undo_tx(tx: Transaction, bucket_idx: int) -> None:
+        nonlocal cash_usd, realized_pnl_usd
+        rate = float(tx.fx_rate_to_usd) if tx.fx_rate_to_usd and tx.fx_rate_to_usd > 0 else ((1.0 / fx) if tx.currency == "HKD" else 1.0)
+        if tx.side == "BUY" and tx.asset_class != "cash":
+            sym = tx.symbol
+            qty_map[sym] = max(0.0, qty_map.get(sym, 0.0) - float(tx.quantity))
+            cb_native_map[sym] = max(0.0, cb_native_map.get(sym, 0.0) - float(tx.quantity) * float(tx.price))
+            if tx.broker in ("paper", "alpaca"):
+                cash_usd += (float(tx.quantity) * float(tx.price) + float(tx.fees or 0.0)) * rate
+        elif tx.side == "SELL" and tx.asset_class != "cash":
+            sym = tx.symbol
+            tx_qty = max(float(tx.quantity), 1e-9)
+            if tx.realized_pnl_usd is not None:
+                pnl_native = float(tx.realized_pnl_usd) / max(rate, 1e-6)
+                unit_cost = max(0.0, float(tx.price) - (pnl_native + float(tx.fees or 0.0)) / tx_qty)
+            else:
+                unit_cost = float(tx.price)
+            qty_map[sym] = qty_map.get(sym, 0.0) + float(tx.quantity)
+            cb_native_map[sym] = cb_native_map.get(sym, 0.0) + unit_cost * float(tx.quantity)
+            proceeds_usd = max(0.0, float(tx.quantity) * float(tx.price) - float(tx.fees or 0.0)) * rate
+            cash_usd = max(0.0, cash_usd - proceeds_usd)
+            realized_pnl_usd -= float(tx.realized_pnl_usd or 0.0)
+        elif tx.side == "DEPOSIT":
+            amt_usd = float(tx.quantity) * rate
+            cash_usd = max(0.0, cash_usd - amt_usd)
+            daily_net_cf[bucket_idx] += amt_usd
+        elif tx.side == "WITHDRAW":
+            amt_usd = float(tx.quantity) * rate
+            cash_usd += amt_usd
+            daily_net_cf[bucket_idx] -= amt_usd
+
+    def _undo_synthetic(ev: dict[str, Any], bucket_idx: int) -> None:
+        sym = ev["symbol"]
+        rate = (1.0 / fx) if ev["currency"] == "HKD" else 1.0
+        cost_usd = ev["quantity"] * ev["avg_cost"] * rate
+        qty_map[sym] = max(0.0, qty_map.get(sym, 0.0) - ev["quantity"])
+        cb_native_map[sym] = max(0.0, cb_native_map.get(sym, 0.0) - ev["quantity"] * ev["avg_cost"])
+        daily_net_cf[bucket_idx] += cost_usd
+
+    # Walk backward from i = n-1 down to 0
+    # First handle any future-dated transactions (> end_date) defensively by ignoring/recording on last day
+    all_tx_dates_desc = sorted(tx_by_date.keys(), reverse=True)
+    all_syn_dates_desc = sorted(syn_by_date.keys(), reverse=True)
+
+    for i in range(n - 1, -1, -1):
+        inv_usd, cb_usd = _compute_day_totals(i)
+        daily_invested[i] = inv_usd
+        daily_cost_basis[i] = cb_usd
+        daily_cash[i] = cash_usd
+        daily_equity[i] = inv_usd + cash_usd
+        daily_unrealized[i] = inv_usd - cb_usd
+        daily_realized[i] = realized_pnl_usd
+
+        if i == 0:
+            break
+
+        prev_d = dates[i - 1]
+        curr_d = dates[i]
+        # Undo transactions falling in (prev_d, curr_d] (plus anything > end_date when i == n - 1)
+        for d_str in all_tx_dates_desc:
+            in_bucket = (prev_d < d_str <= curr_d) or (i == n - 1 and d_str > curr_d)
+            if in_bucket:
+                for tx in tx_by_date[d_str]:
+                    _undo_tx(tx, i)
+        for d_str in all_syn_dates_desc:
+            if prev_d < d_str <= curr_d:
+                for ev in syn_by_date[d_str]:
+                    _undo_synthetic(ev, i)
+
+    # Fetch existing rows once to support preserve_live
+    existing_rows = {
+        r.date: r
+        for r in db.query(PortfolioSnapshot).filter(PortfolioSnapshot.date >= start_date).all()
+    }
+
+    # Build final forward equity / net_cf series (honoring preserved historical live snapshots)
+    final_eq = list(daily_equity)
+    final_cf = list(daily_net_cf)
+    if preserve_live:
+        for i in range(n - 1):
+            ex = existing_rows.get(dates[i])
+            if ex is not None and ex.source == "live":
+                final_eq[i] = float(ex.total_equity_usd)
+                final_cf[i] = float(ex.net_cash_flow_usd)
+
+    # Forward TWR & SPY index
+    twr_idx = [100.0] * n
+    spy_base = max(spy_closes[0], 1e-6)
+    spy_idx = [(c / spy_base) * 100.0 for c in spy_closes]
+    for i in range(1, n):
+        prev_eq = final_eq[i - 1]
+        if prev_eq > 1.0:
+            daily_ret = max(-0.5, min(1.0, (final_eq[i] - final_cf[i]) / prev_eq - 1.0))
+        else:
+            daily_ret = 0.0
+        twr_idx[i] = twr_idx[i - 1] * (1.0 + daily_ret)
+
+    # Upsert snapshots
+    persisted: list[PortfolioSnapshot] = []
+    for i, d_str in enumerate(dates):
+        ex = existing_rows.get(d_str)
+        is_today = i == n - 1
+        if ex is not None and not is_today and preserve_live and ex.source == "live":
+            ex.twr_index = round(twr_idx[i], 4)
+            ex.benchmark_spy_index = round(spy_idx[i], 4)
+            persisted.append(ex)
+            continue
+
+        snap_source = "live" if is_today else "replayed"
+        if ex is None:
+            ex = PortfolioSnapshot(
+                date=d_str,
+                total_equity_usd=round(daily_equity[i], 2),
+                invested_value_usd=round(daily_invested[i], 2),
+                cash_usd=round(daily_cash[i], 2),
+                cost_basis_usd=round(daily_cost_basis[i], 2),
+                unrealized_pnl_usd=round(daily_unrealized[i], 2),
+                realized_pnl_usd=round(daily_realized[i], 2),
+                net_cash_flow_usd=round(daily_net_cf[i], 2),
+                twr_index=round(twr_idx[i], 4),
+                benchmark_spy_index=round(spy_idx[i], 4),
+                source=snap_source,
+            )
+            db.add(ex)
+        else:
+            ex.total_equity_usd = round(daily_equity[i], 2)
+            ex.invested_value_usd = round(daily_invested[i], 2)
+            ex.cash_usd = round(daily_cash[i], 2)
+            ex.cost_basis_usd = round(daily_cost_basis[i], 2)
+            ex.unrealized_pnl_usd = round(daily_unrealized[i], 2)
+            ex.realized_pnl_usd = round(daily_realized[i], 2)
+            ex.net_cash_flow_usd = round(daily_net_cf[i], 2)
+            ex.twr_index = round(twr_idx[i], 4)
+            ex.benchmark_spy_index = round(spy_idx[i], 4)
+            ex.source = snap_source
+        persisted.append(ex)
+
+    db.commit()
+    return persisted
+
+
+def capture_today_snapshot(db: Session) -> PortfolioSnapshot:
+    """Capture or update today's live PortfolioSnapshot chained cleanly to the prior TWR index."""
+    existing_count = db.query(PortfolioSnapshot).count()
+    if existing_count == 0:
+        snaps = rebuild_portfolio_snapshots(db, days=180, preserve_live=False)
+        return snaps[-1]
+
+    summary = get_portfolio_summary(db)
+    spy_df, _ = market_data_service.get_history_df("SPY", days=10)
+    today_str = str(spy_df["Date"].iloc[-1]) if not spy_df.empty else datetime.now(timezone.utc).date().isoformat()
+    spy_close = float(spy_df["Close"].iloc[-1]) if not spy_df.empty else 100.0
+
+    # Sum net external cash flows occurring after the previous snapshot date up through today
+    prev_snap = (
+        db.query(PortfolioSnapshot)
+        .filter(PortfolioSnapshot.date < today_str)
+        .order_by(PortfolioSnapshot.date.desc())
+        .first()
+    )
+    earliest_snap = db.query(PortfolioSnapshot).order_by(PortfolioSnapshot.date.asc()).first()
+
+    net_cf_today = 0.0
+    if prev_snap is not None:
+        cf_txs = db.query(Transaction).filter(Transaction.side.in_(["DEPOSIT", "WITHDRAW"])).all()
+        for tx in cf_txs:
+            d_str = _tx_date_str(tx)
+            if d_str > prev_snap.date:
+                rate = float(tx.fx_rate_to_usd or 1.0)
+                amt_usd = float(tx.quantity) * rate
+                net_cf_today += amt_usd if tx.side == "DEPOSIT" else -amt_usd
+
+        # Include any manual/CSV holdings added today without BUY transactions
+        syms_with_buy = {
+            r[0]
+            for r in db.query(Transaction.symbol)
+            .filter(Transaction.side == "BUY", Transaction.asset_class != "cash")
+            .distinct()
+            .all()
+        }
+        fx = summary["fx_usd_hkd"]
+        for h in db.query(Holding).filter(Holding.source.in_(["manual", "csv", "alpaca"])).all():
+            if h.symbol not in syms_with_buy and (h.purchase_date or "")[:10] > prev_snap.date:
+                rate = (1.0 / fx) if h.currency == "HKD" else 1.0
+                net_cf_today += float(h.quantity) * float(h.avg_cost) * rate
+
+        prev_eq = float(prev_snap.total_equity_usd)
+        if prev_eq > 1.0:
+            daily_ret = max(-0.5, min(1.0, (summary["total_equity_usd"] - net_cf_today) / prev_eq - 1.0))
+        else:
+            daily_ret = 0.0
+        twr_today = float(prev_snap.twr_index) * (1.0 + daily_ret)
+    else:
+        twr_today = 100.0
+
+    # Anchor SPY index cleanly to earliest snapshot or prior snapshot
+    if prev_snap is not None and not spy_df.empty:
+        s_dates = [str(d) for d in spy_df["Date"].tolist()]
+        s_closes = [float(c) for c in spy_df["Close"].astype(float).tolist()]
+        prev_spy = _price_on_date(s_dates, s_closes, prev_snap.date)
+        spy_index_today = float(prev_snap.benchmark_spy_index) * (spy_close / max(prev_spy, 1e-6))
+    elif earliest_snap is not None:
+        spy_index_today = float(earliest_snap.benchmark_spy_index)
+    else:
+        spy_index_today = 100.0
+
+    snap = db.query(PortfolioSnapshot).filter(PortfolioSnapshot.date == today_str).first()
+    if snap is None:
+        snap = PortfolioSnapshot(
+            date=today_str,
+            total_equity_usd=round(summary["total_equity_usd"], 2),
+            invested_value_usd=round(summary["invested_value_usd"], 2),
+            cash_usd=round(summary["total_cash_usd"], 2),
+            cost_basis_usd=round(summary["cost_basis_usd"], 2),
+            unrealized_pnl_usd=round(summary["unrealized_pnl_usd"], 2),
+            realized_pnl_usd=round(summary["realized_pnl_usd"], 2),
+            net_cash_flow_usd=round(net_cf_today, 2),
+            twr_index=round(twr_today, 4),
+            benchmark_spy_index=round(spy_index_today, 4),
+            source="live",
+        )
+        db.add(snap)
+    else:
+        snap.total_equity_usd = round(summary["total_equity_usd"], 2)
+        snap.invested_value_usd = round(summary["invested_value_usd"], 2)
+        snap.cash_usd = round(summary["total_cash_usd"], 2)
+        snap.cost_basis_usd = round(summary["cost_basis_usd"], 2)
+        snap.unrealized_pnl_usd = round(summary["unrealized_pnl_usd"], 2)
+        snap.realized_pnl_usd = round(summary["realized_pnl_usd"], 2)
+        snap.net_cash_flow_usd = round(net_cf_today, 2)
+        snap.twr_index = round(twr_today, 4)
+        snap.benchmark_spy_index = round(spy_index_today, 4)
+        snap.source = "live"
+
+    db.commit()
+    db.refresh(snap)
+    return snap
+
+
+def compute_equity_curve(db: Session, days: int = 90, rebuild: bool = False) -> list[dict[str, Any]]:
+    """
+    Return portfolio equity curve backed by persisted daily PortfolioSnapshot rows
+    reconstructed via transaction replay with Time-Weighted Return (TWR) vs. S&P 500 (SPY).
+    """
+    summary = get_portfolio_summary(db)
+    spy_df, _ = market_data_service.get_history_df("SPY", days=max(days, 10))
+    latest_spy_date = str(spy_df["Date"].iloc[-1]) if not spy_df.empty else datetime.now(timezone.utc).date().isoformat()
+
+    rows = db.query(PortfolioSnapshot).order_by(PortfolioSnapshot.date.asc()).all()
+    needs_rebuild = rebuild or len(rows) < min(days, 14)
+    if not needs_rebuild and rows:
+        last_row = rows[-1]
+        if last_row.date != latest_spy_date or abs(float(last_row.total_equity_usd) - float(summary["total_equity_usd"])) > 1.0:
+            needs_rebuild = True
+
+    if needs_rebuild:
+        rebuild_portfolio_snapshots(db, days=max(days, 180), preserve_live=not rebuild)
+        rows = db.query(PortfolioSnapshot).order_by(PortfolioSnapshot.date.asc()).all()
+
+    window = rows[-days:] if len(rows) > days else rows
+    if not window:
+        return []
+
+    first = window[0]
+    base_eq = max(float(first.total_equity_usd), 1.0)
+    base_twr = max(float(first.twr_index), 1e-6)
+    base_spy = max(float(first.benchmark_spy_index), 1e-6)
 
     points: list[dict[str, Any]] = []
-    start_equity = None
-    start_spy = spy_closes[0] if spy_closes else 1.0
-
-    for i, d in enumerate(dates):
-        inv_usd = 0.0
-        for h, closes in holding_series:
-            rate = (1.0 / fx) if h["currency"] == "HKD" else 1.0
-            px = h["current_price"] if i == len(dates) - 1 else closes[i]
-            inv_usd += h["quantity"] * px * rate
-        eq = inv_usd + total_cash_usd
-        if start_equity is None:
-            start_equity = max(eq, 1.0)
-        bm_ratio = spy_closes[i] / max(start_spy, 1e-6)
-        bm_val = start_equity * bm_ratio
+    for r in window:
+        twr_ret = ((float(r.twr_index) / base_twr) - 1.0) * 100.0
+        bm_ratio = float(r.benchmark_spy_index) / base_spy
+        bm_ret = (bm_ratio - 1.0) * 100.0
         points.append(
             {
-                "date": d,
-                "total_equity_usd": round(eq, 2),
-                "invested_value_usd": round(inv_usd, 2),
-                "cash_usd": round(total_cash_usd, 2),
-                "unrealized_pnl_usd": round(inv_usd - cost_basis_usd, 2),
-                "benchmark_value_usd": round(bm_val, 2),
-                "return_pct": round(((eq / start_equity) - 1.0) * 100.0, 2),
-                "benchmark_return_pct": round((bm_ratio - 1.0) * 100.0, 2),
+                "date": r.date,
+                "total_equity_usd": round(float(r.total_equity_usd), 2),
+                "invested_value_usd": round(float(r.invested_value_usd), 2),
+                "cash_usd": round(float(r.cash_usd), 2),
+                "unrealized_pnl_usd": round(float(r.unrealized_pnl_usd), 2),
+                "benchmark_value_usd": round(base_eq * bm_ratio, 2),
+                "return_pct": round(twr_ret, 2),
+                "benchmark_return_pct": round(bm_ret, 2),
+                "cost_basis_usd": round(float(r.cost_basis_usd), 2),
+                "realized_pnl_usd": round(float(r.realized_pnl_usd), 2),
+                "net_cash_flow_usd": round(float(r.net_cash_flow_usd), 2),
+                "twr_return_pct": round(twr_ret, 2),
+                "snapshot_source": r.source,
             }
         )
 
@@ -400,6 +800,7 @@ def upsert_manual_holding(
     sector: str | None = None,
     notes: str = "",
     source: str = "manual",
+    capture_snapshot: bool = True,
 ) -> tuple[Holding, bool]:
     """Add or update a holding (returns (holding, created))."""
     norm = normalize_symbol(symbol)
@@ -419,6 +820,11 @@ def upsert_manual_holding(
         existing.source = source
         db.commit()
         db.refresh(existing)
+        if capture_snapshot:
+            try:
+                capture_today_snapshot(db)
+            except Exception:
+                pass
         return existing, False
 
     row = Holding(
@@ -437,6 +843,11 @@ def upsert_manual_holding(
     db.add(row)
     db.commit()
     db.refresh(row)
+    if capture_snapshot:
+        try:
+            capture_today_snapshot(db)
+        except Exception:
+            pass
     return row, True
 
 
@@ -459,6 +870,7 @@ def import_holdings_from_csv(db: Session, csv_text: str, replace_existing: bool 
 
     if replace_existing:
         db.query(Holding).delete()
+        db.query(PortfolioSnapshot).delete()
         db.commit()
 
     imported = 0
@@ -497,11 +909,18 @@ def import_holdings_from_csv(db: Session, csv_text: str, replace_existing: bool 
             currency=raw_curr or None,
             notes=raw_notes or "Imported via CSV",
             source="csv",
+            capture_snapshot=False,
         )
         if created:
             imported += 1
         else:
             updated += 1
+
+    if imported or updated or replace_existing:
+        try:
+            capture_today_snapshot(db)
+        except Exception:
+            pass
 
     return {
         "imported": imported,
@@ -544,9 +963,14 @@ def sync_from_alpaca(db: Session) -> dict[str, Any]:
                 asset_class=p["asset_class"],
                 source="alpaca",
                 notes="Synced from Alpaca",
+                capture_snapshot=False,
             )
             synced += 1
     db.commit()
+    try:
+        capture_today_snapshot(db)
+    except Exception:
+        pass
     return {"synced_positions": synced, "alpaca_cash_usd": usd_bal.cash_balance, "equity": float(acct.get("equity") or 0)}
 
 

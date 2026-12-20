@@ -7,7 +7,9 @@ import {
   NewsBriefResponse,
   OrderPreview,
   OrderRecord,
+  OrderType,
   PortfolioAdvisorResponse,
+  PortfolioSnapshotRecord,
   PortfolioSummary,
   Quote,
   ScannerResponse,
@@ -44,8 +46,15 @@ export const api = {
   // Portfolio
   getPortfolioSummary: (forceTick = false) =>
     requestJson<PortfolioSummary>(`/portfolio/summary?force_tick=${forceTick}`),
-  getEquityCurve: (days = 90) =>
-    requestJson<EquityCurvePoint[]>(`/portfolio/equity-curve?days=${days}`),
+  getEquityCurve: (days = 90, rebuild = false) =>
+    requestJson<EquityCurvePoint[]>(`/portfolio/equity-curve?days=${days}&rebuild=${rebuild}`),
+  getSnapshots: (limit = 180) =>
+    requestJson<PortfolioSnapshotRecord[]>(`/portfolio/snapshots?limit=${limit}`),
+  capturePortfolioSnapshot: (rebuild = false) =>
+    requestJson<{ date: string; snapshots_count: number; total_equity_usd: number; source: string }>(
+      `/portfolio/snapshots/capture?rebuild=${rebuild}`,
+      { method: "POST" }
+    ),
   getTransactions: (limit = 100) =>
     requestJson<TransactionRecord[]>(`/portfolio/transactions?limit=${limit}`),
   addHolding: (payload: {
@@ -124,9 +133,13 @@ export const api = {
   previewOrder: (payload: {
     symbol: string;
     side: "BUY" | "SELL";
-    order_type: "MARKET" | "LIMIT";
+    order_type: OrderType;
     quantity: number;
     limit_price?: number;
+    stop_price?: number;
+    take_profit_price?: number;
+    stop_loss_price?: number;
+    round_to_board_lot?: boolean;
     broker: "paper" | "alpaca";
     notes?: string;
   }) =>
@@ -137,9 +150,13 @@ export const api = {
   placeOrder: (payload: {
     symbol: string;
     side: "BUY" | "SELL";
-    order_type: "MARKET" | "LIMIT";
+    order_type: OrderType;
     quantity: number;
     limit_price?: number;
+    stop_price?: number;
+    take_profit_price?: number;
+    stop_loss_price?: number;
+    round_to_board_lot?: boolean;
     broker: "paper" | "alpaca";
     notes?: string;
   }) =>
@@ -151,6 +168,11 @@ export const api = {
     requestJson<OrderRecord[]>(status ? `/orders?status=${encodeURIComponent(status)}` : "/orders"),
   cancelOrder: (orderId: number) =>
     requestJson<OrderRecord>(`/orders/${orderId}/cancel`, { method: "POST" }),
+  syncAlpacaOrders: () =>
+    requestJson<{ synced: number; filled: number; cancelled: number; skipped?: boolean }>(
+      "/orders/sync-alpaca",
+      { method: "POST" }
+    ),
 
   // Quant Advisor
   getPortfolioAdvice: (includeAiMemo = false) =>
@@ -182,6 +204,7 @@ export const api = {
     base_currency?: "USD" | "HKD";
     risk_profile?: "conservative" | "balanced" | "aggressive";
     llm_provider?: "auto" | "gemini" | "openai" | "anthropic" | "none";
+    enforce_hkex_board_lot?: boolean;
   }) =>
     requestJson<IntegrationStatus>("/settings", {
       method: "PATCH",

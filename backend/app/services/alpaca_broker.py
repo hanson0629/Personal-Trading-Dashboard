@@ -93,6 +93,9 @@ class AlpacaBrokerService:
         quantity: float,
         order_type: str = "MARKET",
         limit_price: float | None = None,
+        stop_price: float | None = None,
+        take_profit_price: float | None = None,
+        stop_loss_price: float | None = None,
     ) -> dict[str, Any]:
         if not self.is_configured():
             raise ValueError("Alpaca API credentials are not configured.")
@@ -101,17 +104,25 @@ class AlpacaBrokerService:
         if norm.endswith(".HK"):
             raise ValueError("Alpaca does not execute Hong Kong (.HK) equities. Use Paper mode for HKEX orders.")
 
+        ot_upper = order_type.upper()
         alpaca_sym = norm.replace("-USD", "/USD") if norm.endswith("-USD") else norm
         tif = "gtc" if norm.endswith("-USD") else "day"
         payload: dict[str, Any] = {
             "symbol": alpaca_sym,
             "qty": str(quantity),
             "side": side.lower(),
-            "type": order_type.lower(),
+            "type": ot_upper.lower(),
             "time_in_force": tif,
         }
-        if order_type.upper() == "LIMIT" and limit_price is not None:
+        if ot_upper in ("LIMIT", "STOP_LIMIT") and limit_price is not None:
             payload["limit_price"] = str(round(limit_price, 4))
+        if ot_upper in ("STOP", "STOP_LIMIT") and stop_price is not None:
+            payload["stop_price"] = str(round(stop_price, 4))
+
+        if take_profit_price is not None and stop_loss_price is not None:
+            payload["order_class"] = "bracket"
+            payload["take_profit"] = {"limit_price": str(round(take_profit_price, 2))}
+            payload["stop_loss"] = {"stop_price": str(round(stop_loss_price, 2))}
 
         settings = get_settings()
         with httpx.Client(timeout=6.0) as client:
@@ -119,6 +130,21 @@ class AlpacaBrokerService:
             if resp.status_code not in (200, 201):
                 raise ValueError(f"Alpaca rejected order ({resp.status_code}): {resp.text[:220]}")
             return resp.json()
+
+    def get_order(self, external_order_id: str) -> dict[str, Any] | None:
+        if not self.is_configured() or not external_order_id:
+            return None
+        settings = get_settings()
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.get(
+                    f"{settings.alpaca_trading_base_url}/v2/orders/{external_order_id}",
+                    params={"nested": "true"},
+                    headers=self._headers(),
+                )
+                return resp.json() if resp.status_code == 200 else None
+        except Exception:
+            return None
 
     def cancel_order(self, external_order_id: str) -> bool:
         if not self.is_configured():

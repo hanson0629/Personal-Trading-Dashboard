@@ -63,6 +63,7 @@ export default function OverviewPage() {
   const [addModalOpen, setAddModalOpen] = useState<boolean>(false);
   const [editingHolding, setEditingHolding] = useState<Holding | null>(null);
   const [csvModalOpen, setCsvModalOpen] = useState<boolean>(false);
+  const [rebuildingCurve, setRebuildingCurve] = useState<boolean>(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -327,19 +328,44 @@ export default function OverviewPage() {
           <div className="panel-header">
             <div>
               <h2 className="panel-title">Portfolio Equity vs S&amp;P 500</h2>
-              <div className="panel-meta">Mark-to-market historical reconstruction across holdings + cash</div>
+              <div className="panel-meta">Transaction-replayed daily snapshots · Time-Weighted Return (TWR)</div>
             </div>
-            <div className="segmented">
-              {[30, 60, 90, 180].map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  className={`seg-btn mono ${curveDays === d ? "active" : ""}`}
-                  onClick={() => setCurveDays(d)}
-                >
-                  {d}D
-                </button>
-              ))}
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                id="btn-rebuild-snapshots"
+                type="button"
+                className="btn btn-xs"
+                disabled={rebuildingCurve}
+                onClick={async () => {
+                  setRebuildingCurve(true);
+                  try {
+                    await api.capturePortfolioSnapshot(true);
+                    const eq = await api.getEquityCurve(curveDays, false);
+                    setCurve(eq);
+                    bumpPortfolioVersion();
+                  } catch {
+                    // ignore
+                  } finally {
+                    setRebuildingCurve(false);
+                  }
+                }}
+                title="Rebuild daily historical snapshots from transactions"
+              >
+                <RefreshCw size={11} className={rebuildingCurve ? "spin" : ""} />
+                <span>{rebuildingCurve ? "Rebuilding..." : "Rebuild"}</span>
+              </button>
+              <div className="segmented">
+                {[30, 60, 90, 180].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    className={`seg-btn mono ${curveDays === d ? "active" : ""}`}
+                    onClick={() => setCurveDays(d)}
+                  >
+                    {d}D
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
           <div className="panel-pad">

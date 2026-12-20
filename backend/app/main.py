@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.database import Base, SessionLocal, engine
+from app.database import Base, SessionLocal, engine, ensure_schema_migrations
 from app.routers import advisor, market, news, portfolio, scanner, settings, trade
 from app.services.market_data import market_data_service, normalize_symbol
 from app.services.portfolio import seed_initial_data_if_needed
@@ -16,6 +16,7 @@ from app.services.portfolio import seed_initial_data_if_needed
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
     db = SessionLocal()
     try:
         seed_initial_data_if_needed(db)

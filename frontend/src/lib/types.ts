@@ -1,6 +1,7 @@
 export type MarketType = "US" | "HK" | "CRYPTO";
 export type RatingType = "STRONG BUY" | "BUY MORE" | "HOLD" | "TRIM" | "SELL";
 export type BaseCurrency = "USD" | "HKD";
+export type OrderType = "MARKET" | "LIMIT" | "STOP" | "STOP_LIMIT";
 
 export interface Quote {
   symbol: string;
@@ -122,6 +123,25 @@ export interface EquityCurvePoint {
   benchmark_value_usd: number;
   return_pct: number;
   benchmark_return_pct: number;
+  cost_basis_usd?: number;
+  realized_pnl_usd?: number;
+  net_cash_flow_usd?: number;
+  twr_return_pct?: number;
+  snapshot_source?: string;
+}
+
+export interface PortfolioSnapshotRecord {
+  date: string;
+  total_equity_usd: number;
+  invested_value_usd: number;
+  cash_usd: number;
+  cost_basis_usd: number;
+  unrealized_pnl_usd: number;
+  realized_pnl_usd: number;
+  net_cash_flow_usd: number;
+  twr_index: number;
+  benchmark_spy_index: number;
+  source: string;
 }
 
 export interface OrderPreview {
@@ -130,7 +150,7 @@ export interface OrderPreview {
   market: string;
   currency: string;
   side: "BUY" | "SELL";
-  order_type: "MARKET" | "LIMIT";
+  order_type: OrderType;
   quantity: number;
   reference_price: number;
   estimated_notional_native: number;
@@ -146,6 +166,14 @@ export interface OrderPreview {
   warnings: string[];
   suggested_stop_loss: number | null;
   suggested_take_profit: number | null;
+  board_lot?: number;
+  rounded_quantity?: number | null;
+  stop_price?: number | null;
+  take_profit_price?: number | null;
+  stop_loss_price?: number | null;
+  bracket_risk_usd?: number | null;
+  bracket_reward_usd?: number | null;
+  bracket_rr_ratio?: number | null;
 }
 
 export interface OrderRecord {
@@ -156,11 +184,17 @@ export interface OrderRecord {
   market: string;
   currency: string;
   side: "BUY" | "SELL";
-  order_type: "MARKET" | "LIMIT";
+  order_type: OrderType;
   quantity: number;
   limit_price: number | null;
+  stop_price?: number | null;
+  take_profit_price?: number | null;
+  stop_loss_price?: number | null;
+  parent_order_id?: number | null;
+  leg_role?: string | null;
+  oco_group_id?: string | null;
   filled_price: number | null;
-  status: "FILLED" | "OPEN" | "CANCELLED" | "REJECTED";
+  status: "FILLED" | "OPEN" | "PENDING_PARENT" | "CANCELLED" | "REJECTED";
   broker: string;
   external_order_id: string | null;
   estimated_total_usd: number;
@@ -386,6 +420,7 @@ export interface IntegrationStatus {
   base_currency: BaseCurrency;
   risk_profile: "conservative" | "balanced" | "aggressive";
   fx_usd_hkd: number;
+  enforce_hkex_board_lot?: boolean;
 }
 
 export interface CsvImportResult {

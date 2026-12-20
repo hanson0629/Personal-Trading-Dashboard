@@ -61,11 +61,17 @@ class Order(Base):
     market: Mapped[str] = mapped_column(String(16), nullable=False, default="US")
     currency: Mapped[str] = mapped_column(String(8), nullable=False, default="USD")
     side: Mapped[str] = mapped_column(String(8), nullable=False)  # BUY | SELL
-    order_type: Mapped[str] = mapped_column(String(16), nullable=False, default="MARKET")  # MARKET | LIMIT
+    order_type: Mapped[str] = mapped_column(String(16), nullable=False, default="MARKET")  # MARKET | LIMIT | STOP | STOP_LIMIT
     quantity: Mapped[float] = mapped_column(Float, nullable=False)
     limit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    take_profit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_loss_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    parent_order_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
+    leg_role: Mapped[str | None] = mapped_column(String(24), nullable=True)  # ENTRY | TAKE_PROFIT | STOP_LOSS
+    oco_group_id: Mapped[str | None] = mapped_column(String(48), index=True, nullable=True)
     filled_price: Mapped[float | None] = mapped_column(Float, nullable=True)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="FILLED")  # FILLED | OPEN | CANCELLED | REJECTED
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="FILLED")  # FILLED | OPEN | PENDING_PARENT | CANCELLED | REJECTED
     broker: Mapped[str] = mapped_column(String(24), nullable=False, default="paper")  # paper | alpaca
     external_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     estimated_total_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -98,7 +104,10 @@ class PortfolioSnapshot(Base):
     cost_basis_usd: Mapped[float] = mapped_column(Float, nullable=False)
     unrealized_pnl_usd: Mapped[float] = mapped_column(Float, nullable=False)
     realized_pnl_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    net_cash_flow_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    twr_index: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
     benchmark_spy_index: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
+    source: Mapped[str] = mapped_column(String(24), nullable=False, default="replayed")  # replayed | live
 
 
 class AccountBalance(Base):

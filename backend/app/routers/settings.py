@@ -18,6 +18,7 @@ def get_integration_status(db: Session = Depends(get_db)):
     settings = get_settings()
     base_currency = get_app_setting(db, "base_currency", settings.default_base_currency)
     risk_profile = get_app_setting(db, "risk_profile", settings.risk_profile)
+    enforce_hkex = get_app_setting(db, "enforce_hkex_board_lot", "false").lower() == "true"
     return {
         "alpaca_configured": settings.alpaca_configured,
         "alpaca_paper": settings.alpaca_paper,
@@ -32,6 +33,7 @@ def get_integration_status(db: Session = Depends(get_db)):
         "base_currency": base_currency,
         "risk_profile": risk_profile,
         "fx_usd_hkd": market_data_service.get_usd_hkd_rate(),
+        "enforce_hkex_board_lot": enforce_hkex,
     }
 
 
@@ -43,6 +45,8 @@ def update_settings(payload: SettingsUpdateRequest, db: Session = Depends(get_db
         set_app_setting(db, "risk_profile", payload.risk_profile)
     if payload.llm_provider is not None:
         set_app_setting(db, "llm_provider", payload.llm_provider)
+    if payload.enforce_hkex_board_lot is not None:
+        set_app_setting(db, "enforce_hkex_board_lot", "true" if payload.enforce_hkex_board_lot else "false")
     return get_integration_status(db)
 
 

@@ -238,3 +238,315 @@ def test_scanner_excludes_simulated_when_live_present(monkeypatch):
     assert mixed_res["has_mixed_sources"] is True
     assert any(o["symbol"] == "SUI-USD" for o in mixed_res["opportunities"])
 
+
+def test_legacy_schema_migration_idempotent(tmp_path):
+    from sqlalchemy import create_engine, inspect, text
+    from app.database import ensure_schema_migrations
+
+    legacy_db = tmp_path / "legacy.db"
+    eng = create_engine(f"sqlite:///{legacy_db}", connect_args={"check_same_thread": False})
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE orders (
+                    id INTEGER PRIMARY KEY,
+                    symbol VARCHAR(32) NOT NULL,
+                    name VARCHAR(128) NOT NULL,
+                    asset_class VARCHAR(32) NOT NULL,
+                    market VARCHAR(16) NOT NULL,
+                    currency VARCHAR(8) NOT NULL,
+                    side VARCHAR(8) NOT NULL,
+                    order_type VARCHAR(16) NOT NULL,
+                    quantity FLOAT NOT NULL,
+                    limit_price FLOAT,
+                    filled_price FLOAT,
+                    status VARCHAR(24) NOT NULL,
+                    broker VARCHAR(24) NOT NULL,
+                    external_order_id VARCHAR(128),
+                    estimated_total_usd FLOAT NOT NULL,
+                    notes TEXT NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    filled_at DATETIME
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE portfolio_snapshots (
+                    id INTEGER PRIMARY KEY,
+                    date VARCHAR(16) NOT NULL UNIQUE,
+                    total_equity_usd FLOAT NOT NULL,
+                    invested_value_usd FLOAT NOT NULL,
+                    cash_usd FLOAT NOT NULL,
+                    cost_basis_usd FLOAT NOT NULL,
+                    unrealized_pnl_usd FLOAT NOT NULL,
+                    realized_pnl_usd FLOAT NOT NULL,
+                    benchmark_spy_index FLOAT NOT NULL
+                )
+                """
+            )
+        )
+
+    ensure_schema_migrations(eng)
+    ensure_schema_migrations(eng)  # idempotent second call
+
+    insp = inspect(eng)
+    order_cols = {c["name"] for c in insp.get_columns("orders")}
+    assert {"stop_price", "take_profit_price", "stop_loss_price", "parent_order_id", "leg_role", "oco_group_id"}.issubset(order_cols)
+    order_idxs = {i["name"] for i in insp.get_indexes("orders")}
+    assert {"ix_orders_parent_order_id", "ix_orders_oco_group_id"}.issubset(order_idxs)
+    snap_cols = {c["name"] for c in insp.get_columns("portfolio_snapshots")}
+    assert {"net_cash_flow_usd", "twr_index", "source"}.issubset(snap_cols)
+    eng.dispose()
+
+
+def test_portfolio_snapshots_and_twr_cash_flow(client: TestClient):
+    cap = client.post("/api/portfolio/snapshots/capture?rebuild=true")
+    assert cap.status_code == 200
+    assert cap.json()["snapshots_count"] >= 15
+    assert cap.json()["source"] == "live"
+
+    curve_before = client.get("/api/portfolio/equity-curve?days=30").json()
+    assert len(curve_before) >= 15
+    eq_before = curve_before[-1]["total_equity_usd"]
+    twr_before = curve_before[-1]["twr_return_pct"]
+
+    # Deposit $20,000 USD cash — equity jumps, TWR stays virtually flat
+    dep = client.post("/api/portfolio/cash", json={"currency": "USD", "amount": 20000.0, "mode": "deposit"})
+    assert dep.status_code == 200
+
+    txs = client.get("/api/portfolio/transactions?limit=10").json()
+    assert any(t["side"] == "DEPOSIT" and abs(t["quantity"] - 20000.0) < 0.01 for t in txs)
+
+    curve_after = client.get("/api/portfolio/equity-curve?days=30").json()
+    eq_after = curve_after[-1]["total_equity_usd"]
+    twr_after = curve_after[-1]["twr_return_pct"]
+    assert eq_after >= eq_before + 19500.0
+    assert abs(twr_after - twr_before) < 1.0
+
+    snaps = client.get("/api/portfolio/snapshots?limit=10").json()
+    assert len(snaps) >= 5
+    assert snaps[-1]["source"] == "live"
+    assert snaps[-1]["net_cash_flow_usd"] >= 20000.0
+
+
+def test_bracket_oco_and_stop_orders_paper(client: TestClient, monkeypatch):
+    from app.database import SessionLocal
+    from app.models import Order
+    from app.services import execution as exec_mod
+
+    q_nvda = client.get("/api/market/quote/NVDA").json()
+    ref_px = float(q_nvda["price"])
+    sl_px = round(ref_px * 0.92, 2)
+    tp_px = round(ref_px * 1.08, 2)
+
+    # 1) Immediate MARKET BUY with bracket SL + TP -> parent FILLED, child legs OPEN
+    mkt_res = client.post(
+        "/api/orders",
+        json={
+            "symbol": "NVDA",
+            "side": "BUY",
+            "order_type": "MARKET",
+            "quantity": 2,
+            "stop_loss_price": sl_px,
+            "take_profit_price": tp_px,
+            "broker": "paper",
+        },
+    )
+    assert mkt_res.status_code == 200
+    parent = mkt_res.json()
+    assert parent["status"] == "FILLED"
+    assert parent["leg_role"] == "ENTRY"
+    assert parent["oco_group_id"] == f"BRK-{parent['id']}"
+
+    orders = client.get("/api/orders").json()
+    children = [o for o in orders if o.get("parent_order_id") == parent["id"]]
+    assert len(children) == 2
+    assert {c["leg_role"] for c in children} == {"STOP_LOSS", "TAKE_PROFIT"}
+    assert all(c["status"] == "OPEN" for c in children)
+    tp_child = next(c for c in children if c["leg_role"] == "TAKE_PROFIT")
+    sl_child = next(c for c in children if c["leg_role"] == "STOP_LOSS")
+
+    # 2) Trigger TP fill via mocked quote -> TP fills and sibling SL auto-cancels (OCO)
+    orig_get_quote = exec_mod.market_data_service.get_quote
+
+    def fake_quote_tp(sym, force_tick=False):
+        q = dict(orig_get_quote(sym, force_tick=force_tick))
+        if sym == "NVDA":
+            q["price"] = round(tp_px + 2.0, 2)
+        return q
+
+    monkeypatch.setattr(exec_mod.market_data_service, "get_quote", fake_quote_tp)
+    with SessionLocal() as db:
+        filled_cnt = exec_mod.evaluate_open_orders(db)
+        assert filled_cnt >= 1
+        tp_db = db.query(Order).filter(Order.id == tp_child["id"]).first()
+        sl_db = db.query(Order).filter(Order.id == sl_child["id"]).first()
+        assert tp_db.status == "FILLED"
+        assert sl_db.status == "CANCELLED"
+    monkeypatch.setattr(exec_mod.market_data_service, "get_quote", orig_get_quote)
+
+    # 3) Far-below BUY LIMIT with bracket -> parent OPEN, children PENDING_PARENT, cancel cascades
+    lim_res = client.post(
+        "/api/orders",
+        json={
+            "symbol": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "quantity": 2,
+            "limit_price": 50.0,
+            "stop_loss_price": 45.0,
+            "take_profit_price": 60.0,
+            "broker": "paper",
+        },
+    )
+    assert lim_res.status_code == 200
+    lim_parent = lim_res.json()
+    assert lim_parent["status"] == "OPEN"
+    orders_after = client.get("/api/orders").json()
+    lim_children = [o for o in orders_after if o.get("parent_order_id") == lim_parent["id"]]
+    assert len(lim_children) == 2
+    assert all(c["status"] == "PENDING_PARENT" for c in lim_children)
+
+    cancel_res = client.post(f"/api/orders/{lim_parent['id']}/cancel")
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["status"] == "CANCELLED"
+    orders_cancelled = client.get("/api/orders").json()
+    for ch in [o for o in orders_cancelled if o.get("parent_order_id") == lim_parent["id"]]:
+        assert ch["status"] == "CANCELLED"
+
+    # 4) Standalone STOP order trigger & fill
+    q_msft = client.get("/api/market/quote/MSFT").json()
+    stop_trig = round(float(q_msft["price"]) * 1.10, 2)
+    stop_res = client.post(
+        "/api/orders",
+        json={
+            "symbol": "MSFT",
+            "side": "BUY",
+            "order_type": "STOP",
+            "quantity": 1,
+            "stop_price": stop_trig,
+            "broker": "paper",
+        },
+    )
+    assert stop_res.status_code == 200
+    stop_ord = stop_res.json()
+    assert stop_ord["status"] == "OPEN"
+
+    def fake_quote_stop(sym, force_tick=False):
+        q = dict(orig_get_quote(sym, force_tick=force_tick))
+        if sym == "MSFT":
+            q["price"] = round(stop_trig + 1.0, 2)
+        return q
+
+    monkeypatch.setattr(exec_mod.market_data_service, "get_quote", fake_quote_stop)
+    with SessionLocal() as db:
+        exec_mod.evaluate_open_orders(db)
+        st_db = db.query(Order).filter(Order.id == stop_ord["id"]).first()
+        assert st_db.status == "FILLED"
+
+
+def test_hkex_board_lot_rounding_and_strict_mode(client: TestClient):
+    try:
+        # Flexible mode (default): odd lot warns and suggests rounded_quantity
+        prev_flex = client.post(
+            "/api/orders/preview",
+            json={"symbol": "0700.HK", "side": "BUY", "order_type": "MARKET", "quantity": 150, "broker": "paper"},
+        ).json()
+        assert prev_flex["board_lot"] == 100
+        assert prev_flex["can_execute"] is True
+        assert prev_flex["rounded_quantity"] == 200
+
+        # Auto-round flag updates quantity to exact board-lot multiple
+        prev_round = client.post(
+            "/api/orders/preview",
+            json={
+                "symbol": "0700.HK",
+                "side": "BUY",
+                "order_type": "MARKET",
+                "quantity": 150,
+                "round_to_board_lot": True,
+                "broker": "paper",
+            },
+        ).json()
+        assert prev_round["quantity"] == 200.0
+
+        # Strict mode blocks odd lot execution
+        upd = client.patch("/api/settings", json={"enforce_hkex_board_lot": True})
+        assert upd.status_code == 200
+        assert upd.json()["enforce_hkex_board_lot"] is True
+
+        prev_strict = client.post(
+            "/api/orders/preview",
+            json={"symbol": "0700.HK", "side": "BUY", "order_type": "MARKET", "quantity": 150, "broker": "paper"},
+        ).json()
+        assert prev_strict["can_execute"] is False
+    finally:
+        client.patch("/api/settings", json={"enforce_hkex_board_lot": False})
+
+
+def test_alpaca_open_order_sync_idempotent(client: TestClient, monkeypatch):
+    from app.database import SessionLocal
+    from app.models import Holding, Order, Transaction
+    from app.services import execution as exec_mod
+
+    ext_id = "alp-test-order-001"
+    with SessionLocal() as db:
+        pre_qty = db.query(Holding).filter(Holding.symbol == "AMD").first()
+        start_qty = float(pre_qty.quantity) if pre_qty else 0.0
+        ord_row = Order(
+            symbol="AMD",
+            name="Advanced Micro Devices",
+            asset_class="us_equity",
+            market="US",
+            currency="USD",
+            side="BUY",
+            order_type="LIMIT",
+            quantity=3.0,
+            limit_price=150.0,
+            status="OPEN",
+            broker="alpaca",
+            external_order_id=ext_id,
+            estimated_total_usd=450.0,
+            notes="Mock Alpaca fill test",
+        )
+        db.add(ord_row)
+        db.commit()
+        ord_id = ord_row.id
+
+    monkeypatch.setattr(exec_mod.alpaca_broker, "is_configured", lambda: True)
+    monkeypatch.setattr(
+        exec_mod.alpaca_broker,
+        "get_order",
+        lambda eid: {
+            "id": eid,
+            "status": "filled",
+            "filled_avg_price": "150.00",
+            "filled_qty": "3",
+            "legs": [],
+        },
+    )
+
+    s1 = client.post("/api/orders/sync-alpaca")
+    assert s1.status_code == 200
+    assert s1.json()["filled"] >= 1
+
+    # Second sync must remain completely idempotent
+    s2 = client.post("/api/orders/sync-alpaca")
+    assert s2.status_code == 200
+    assert s2.json()["filled"] == 0
+
+    with SessionLocal() as db:
+        o = db.query(Order).filter(Order.id == ord_id).first()
+        assert o.status == "FILLED"
+        assert abs(o.filled_price - 150.0) < 0.01
+        h = db.query(Holding).filter(Holding.symbol == "AMD").first()
+        assert h is not None
+        assert abs(float(h.quantity) - (start_qty + 3.0)) < 1e-4
+        txs = db.query(Transaction).filter(Transaction.external_order_id == ext_id).all()
+        assert len(txs) == 1
+
+

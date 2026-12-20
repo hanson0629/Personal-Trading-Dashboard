@@ -31,6 +31,7 @@ export default function SettingsPage() {
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [testingAlpaca, setTestingAlpaca] = useState(false);
   const [syncingAlpaca, setSyncingAlpaca] = useState(false);
+  const [rebuildingSnapshots, setRebuildingSnapshots] = useState(false);
 
   useEffect(() => {
     refreshStatus();
@@ -108,6 +109,33 @@ export default function SettingsPage() {
     await refreshStatus();
     bumpPortfolioVersion();
     setFeedback({ kind: "ok", text: `Quantitative advisor risk profile updated to ${risk_profile}.` });
+  };
+
+  const handleHkexBoardLot = async (enforce_hkex_board_lot: boolean) => {
+    await api.updateSettings({ enforce_hkex_board_lot });
+    await refreshStatus();
+    bumpPortfolioVersion();
+    setFeedback({
+      kind: "ok",
+      text: `HKEX board-lot rule set to ${enforce_hkex_board_lot ? "Strict Lots (odd lots blocked)" : "Flexible (odd lots warned with rounding)"}.`,
+    });
+  };
+
+  const handleRebuildSnapshots = async () => {
+    setRebuildingSnapshots(true);
+    setFeedback(null);
+    try {
+      const res = await api.capturePortfolioSnapshot(true);
+      bumpPortfolioVersion();
+      setFeedback({
+        kind: "ok",
+        text: `Rebuilt ${res.snapshots_count} daily portfolio snapshots with transaction-based TWR history.`,
+      });
+    } catch (err) {
+      setFeedback({ kind: "err", text: err instanceof Error ? err.message : "Snapshot rebuild failed" });
+    } finally {
+      setRebuildingSnapshots(false);
+    }
   };
 
   const status = integrationStatus;
@@ -228,7 +256,16 @@ export default function SettingsPage() {
                   Clear demo holdings to load your own, or restore starter positions
                 </div>
               </div>
-              <div style={{ display: "flex", gap: 8 }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  id="settings-rebuild-snapshots"
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleRebuildSnapshots}
+                  disabled={rebuildingSnapshots}
+                >
+                  <RefreshCw size={13} /> {rebuildingSnapshots ? "Rebuilding..." : "Rebuild Daily Snapshots"}
+                </button>
                 <button type="button" className="btn btn-sm" onClick={() => handleReset("demo")}>
                   <RotateCcw size={13} /> Restore Demo
                 </button>
@@ -327,6 +364,31 @@ export default function SettingsPage() {
                       {rp}
                     </button>
                   ))}
+                </div>
+              </div>
+
+              <div className="control-row">
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 500 }}>HKEX Board-Lot Rule</div>
+                  <div className="txt-muted" style={{ fontSize: 11.5 }}>Warn odd lots with rounding helper, or strictly block them</div>
+                </div>
+                <div className="segmented">
+                  <button
+                    id="settings-hkex-flexible"
+                    type="button"
+                    className={`seg-btn ${!status?.enforce_hkex_board_lot ? "active" : ""}`}
+                    onClick={() => handleHkexBoardLot(false)}
+                  >
+                    Flexible
+                  </button>
+                  <button
+                    id="settings-hkex-strict"
+                    type="button"
+                    className={`seg-btn ${status?.enforce_hkex_board_lot ? "active" : ""}`}
+                    onClick={() => handleHkexBoardLot(true)}
+                  >
+                    Strict Lots
+                  </button>
                 </div>
               </div>
             </div>
